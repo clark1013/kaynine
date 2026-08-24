@@ -95,7 +95,7 @@ CREATE TABLE command_results (
 );
 "#;
 
-pub(crate) const CURRENT_USER_VERSION: i64 = 1;
+pub(crate) const CURRENT_USER_VERSION: i64 = 2;
 
 pub(crate) fn migrate(conn: &mut Connection) -> Result<(), KaynineError> {
     let version: i64 = conn
@@ -103,11 +103,20 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<(), KaynineError> {
         .map_err(crate::sqlite::connection::store_err)?;
     match version {
         CURRENT_USER_VERSION => Ok(()),
-        0 => {
+        0 | 1 => {
+            // Fresh DBs apply v1 then v2 sequentially, ending at
+            // user_version=2. There is no deployed v1 data to backfill
+            // (fresh project); the v2 column default '' is only a
+            // placeholder for legacy rows, and new writes always
+            // populate branch_id.
             let tx = conn
                 .transaction()
                 .map_err(crate::sqlite::connection::store_err)?;
-            tx.execute_batch(SCHEMA_V1)
+            if version == 0 {
+                tx.execute_batch(SCHEMA_V1)
+                    .map_err(crate::sqlite::connection::store_err)?;
+            }
+            tx.execute_batch("ALTER TABLE entries ADD COLUMN branch_id TEXT NOT NULL DEFAULT '';")
                 .map_err(crate::sqlite::connection::store_err)?;
             tx.pragma_update(None, "user_version", CURRENT_USER_VERSION)
                 .map_err(crate::sqlite::connection::store_err)?;
