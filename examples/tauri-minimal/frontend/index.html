@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Kaynine</title>
+    <style>
+      body { font-family: sans-serif; margin: 16px; }
+      #log { margin-top: 12px; padding: 8px; border: 1px solid #ccc; height: 300px; overflow-y: auto; }
+      input { width: 320px; }
+      button { margin-left: 4px; }
+    </style>
+  </head>
+  <body>
+    <h2>Kaynine Minimal Host</h2>
+    <div>
+      <button id="create">创建会话</button>
+      <span id="session"></span>
+    </div>
+    <div style="margin-top:8px">
+      <input id="prompt" placeholder="输入消息…" />
+      <button id="send">发送</button>
+    </div>
+    <div style="margin-top:8px">
+      <input id="entry" placeholder="entry_id (fork 点)" />
+      <button id="fork">Fork</button>
+    </div>
+    <ul id="log"></ul>
+    <script type="module">
+      const { invoke } = window.__TAURI__.core;
+      const { listen } = window.__TAURI__.event;
+      const log = (text) => {
+        const li = document.createElement("li");
+        li.textContent = text;
+        document.getElementById("log").appendChild(li);
+      };
+      document.getElementById("create").onclick = async () => {
+        const sid = await invoke("create_session");
+        document.getElementById("session").textContent = sid;
+        log("session: " + sid);
+      };
+      document.getElementById("send").onclick = async () => {
+        const input = document.getElementById("prompt").value;
+        if (!input) return;
+        const runId = await invoke("start_run", { input });
+        log("run started: " + runId);
+      };
+      document.getElementById("fork").onclick = async () => {
+        const entryId = document.getElementById("entry").value;
+        if (!entryId) return;
+        const result = await invoke("fork_at", { entryId });
+        log("forked: " + JSON.stringify(result));
+      };
+      await listen("run-event", (event) => {
+        log(JSON.stringify(event.payload));
+      });
+    </script>
+  </body>
+</html>

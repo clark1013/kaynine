@@ -1,0 +1,25 @@
+{
+  "productName": "kaynine-minimal",
+  "version": "0.1.0",
+  "identifier": "dev.kaynine.minimal",
+  "build": {
+    "frontendDist": "frontend"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "Kaynine",
+        "width": 800,
+        "height": 600
+      }
+    ],
+    "security": {
+      "csp": null,
+      "capabilities": []
+    },
+    "withGlobalTauri": true
+  },
+  "bundle": {
+    "active": false
+  }
+}
