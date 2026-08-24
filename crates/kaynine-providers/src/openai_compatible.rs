@@ -235,6 +235,8 @@ struct StreamState {
     /// ResponseStarted on the first chunk so the core assembler sees it.
     started: bool,
     finish_reason: Option<String>,
+    usage: Option<Usage>,
+    flushed: bool,
 }
 
 /// Wire-index namespaces that must not collide.
@@ -248,6 +250,25 @@ impl StreamState {
             self.next_block += 1;
             id
         })
+    }
+
+    // Chat Completions sends the usage chunk AFTER the finish_reason chunk,
+    // so ResponseCompleted must be held back until the stream actually ends
+    // ([DONE] or EOF) — the core assembler rejects events after completion.
+    fn take_flush(&mut self) -> Vec<ProviderEvent> {
+        let mut events = Vec::new();
+        if !self.flushed {
+            self.flushed = true;
+            if let Some(usage) = self.usage.take() {
+                events.push(ProviderEvent::UsageUpdated(usage));
+            }
+            if let Some(reason) = self.finish_reason.take() {
+                events.push(ProviderEvent::ResponseCompleted {
+                    finish_reason: map_finish_reason(&reason),
+                });
+            }
+        }
+        events
     }
 }
 
@@ -265,7 +286,7 @@ fn map_event(
 ) -> Result<Vec<ProviderEvent>, ProviderError> {
     let data = event.data.trim();
     if data == "[DONE]" {
-        return Ok(Vec::new());
+        return Ok(state.take_flush());
     }
     let Ok(chunk) = serde_json::from_str::<Value>(data) else {
         return Ok(Vec::new());
@@ -335,9 +356,6 @@ fn map_event(
             }
             if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
                 state.finish_reason = Some(reason.to_string());
-                events.push(ProviderEvent::ResponseCompleted {
-                    finish_reason: map_finish_reason(reason),
-                });
             }
         }
     }
@@ -351,11 +369,11 @@ fn map_event(
             .get("completion_tokens")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        events.push(ProviderEvent::UsageUpdated(Usage {
+        state.usage = Some(Usage {
             input_tokens: input,
             output_tokens: output,
             cached_input_tokens: None,
-        }));
+        });
     }
 
     Ok(events)
@@ -399,6 +417,7 @@ impl ModelProvider for OpenAiCompatibleProvider {
         .await?;
 
         let state = std::sync::Arc::new(std::sync::Mutex::new(StreamState::default()));
+        let tail_state = state.clone();
         let stream = sse.flat_map(move |item| {
             let events: Vec<Result<ProviderEvent, ProviderError>> = {
                 let mut state = state.lock().expect("stream state poisoned");
@@ -409,6 +428,17 @@ impl ModelProvider for OpenAiCompatibleProvider {
             };
             futures::stream::iter(events)
         });
+        // Servers that close without [DONE] still need the terminal flush.
+        let stream = stream.chain(futures::stream::once(async move {
+            let mut state = tail_state.lock().expect("stream state poisoned");
+            futures::stream::iter(
+                state
+                    .take_flush()
+                    .into_iter()
+                    .map(Ok)
+                    .collect::<Vec<Result<ProviderEvent, ProviderError>>>(),
+            )
+        }).flatten());
         Ok(Box::pin(stream))
     }
 }
