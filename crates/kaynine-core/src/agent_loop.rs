@@ -5,14 +5,20 @@ use crate::error::{ProviderError, RunFailureReason, ToolError};
 use crate::event::{EventEnvelope, RealtimeEvent};
 use crate::ids::{BranchId, ModelId, RunId, SessionId, ToolCallId, TurnId};
 use crate::message::{ContentBlock, FinishReason, Message, ToolResultPayload};
+use crate::policy::{
+    ApprovalDecision, ApprovalHandler, ApprovalRequest, Decision, Policy, PolicyRequest,
+    SteerSource,
+};
 use crate::provider::{
     validate_request_capabilities, CredentialProvider, GenerationOptions, ModelCapabilities,
     ModelMessage, ModelProvider, ModelRequest, ProviderEvent, ProviderStream, ReasoningLevel,
     TokenCounter,
 };
-use crate::tool::{Tool, ToolContext, ToolExecutionContext, ToolProgress, ToolSpec};
+use crate::tool::{
+    Concurrency, PreparedToolCall, Tool, ToolContext, ToolExecutionContext, ToolProgress, ToolSpec,
+};
 use async_trait::async_trait;
-use futures::StreamExt;
+use futures::{future::join_all, StreamExt};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -45,6 +51,9 @@ pub trait RunHooks: Send + Sync {
     ) -> Result<(), RunFailureReason> {
         Ok(())
     }
+    async fn on_steer_applied(&self, _contents: &[String]) -> Result<(), RunFailureReason> {
+        Ok(())
+    }
 }
 
 pub struct NoopHooks;
@@ -72,6 +81,9 @@ pub struct LoopParams {
     pub max_turns: Option<u32>,
     pub hooks: Arc<dyn RunHooks>,
     pub cancel_grace: std::time::Duration,
+    pub policy: Arc<dyn Policy>,
+    pub approval: Option<Arc<dyn ApprovalHandler>>,
+    pub steer: Option<Arc<dyn SteerSource>>,
 }
 
 #[derive(Debug)]
@@ -301,6 +313,21 @@ async fn drive_turns(
         emit(params, seq, RealtimeEvent::TurnCompleted { finish_reason }).await;
 
         if calls.is_empty() {
+            // The assistant reply stays in the chain when steering continues
+            // the run, so the model sees its own prior answer.
+            chain.push(ModelMessage::Assistant {
+                blocks: assistant_blocks,
+            });
+            match drain_steer(params, seq, &mut chain).await {
+                Err(reason) => {
+                    return LoopOutcome::Failed {
+                        reason,
+                        messages: std::mem::take(produced),
+                    }
+                }
+                Ok(items) if !items.is_empty() => continue,
+                Ok(_) => {}
+            }
             return LoopOutcome::Completed {
                 messages: std::mem::take(produced),
             };
@@ -314,19 +341,161 @@ async fn drive_turns(
         }
 
         let turn_id = TurnId::generate();
-        let mut results: Vec<ToolResultPayload> = Vec::with_capacity(calls.len());
+
+        // Gate phase (sequential, before any execution): resolve each call to
+        // either a finished payload (not executed) or an allowed prepared call.
+        enum Gated {
+            Finished(ToolResultPayload),
+            Allowed(Arc<dyn Tool>, PreparedToolCall),
+        }
+
+        let mut gated: Vec<Gated> = Vec::with_capacity(calls.len());
         for (call_id, name, arguments) in calls {
             if params.cancel.is_cancelled() {
-                results.push(ToolResultPayload {
+                gated.push(Gated::Finished(ToolResultPayload {
                     call_id,
                     is_error: true,
                     text: CANCELLED_BEFORE_START_TEXT.into(),
-                });
+                }));
                 continue;
             }
-            let result = execute_tool(params, seq, &turn_id, call_id, &name, arguments).await;
-            results.push(result);
+            let Some(tool) = params.tools.iter().find(|t| t.spec().name == name) else {
+                gated.push(Gated::Finished(ToolResultPayload {
+                    call_id,
+                    is_error: true,
+                    text: format!("unknown tool: {name}"),
+                }));
+                continue;
+            };
+            let context = ToolContext {
+                session_id: params.session_id.clone(),
+                run_id: params.run_id.clone(),
+                turn_id: turn_id.clone(),
+                call_id: call_id.clone(),
+            };
+            let prepared = match tool.prepare(arguments, &context).await {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    gated.push(Gated::Finished(ToolResultPayload {
+                        call_id,
+                        is_error: true,
+                        text: format!("prepare failed: {error}"),
+                    }));
+                    continue;
+                }
+            };
+            let decision = tokio::select! {
+                biased;
+                _ = params.cancel.cancelled() => {
+                    gated.push(Gated::Finished(ToolResultPayload {
+                        call_id,
+                        is_error: true,
+                        text: CANCELLED_BEFORE_START_TEXT.into(),
+                    }));
+                    continue;
+                }
+                d = params.policy.evaluate(PolicyRequest {
+                    call: prepared.clone(),
+                    session_id: params.session_id.clone(),
+                    run_id: params.run_id.clone(),
+                    turn,
+                }) => match d {
+                    Ok(d) => d,
+                    Err(e) => Decision::Deny {
+                        reason: format!("policy error: {e}"),
+                    },
+                },
+            };
+            match decision {
+                Decision::Allow => gated.push(Gated::Allowed(tool.clone(), prepared)),
+                Decision::Deny { reason } => gated.push(Gated::Finished(ToolResultPayload {
+                    call_id,
+                    is_error: true,
+                    text: format!("权限拒绝: {reason}"),
+                })),
+                Decision::Ask => {
+                    let Some(handler) = params.approval.as_ref() else {
+                        gated.push(Gated::Finished(ToolResultPayload {
+                            call_id,
+                            is_error: true,
+                            text: "权限拒绝: 审批未启用".into(),
+                        }));
+                        continue;
+                    };
+                    let approval_decision = tokio::select! {
+                        biased;
+                        _ = params.cancel.cancelled() => ApprovalDecision::Denied {
+                            reason: CANCELLED_BEFORE_START_TEXT.into(),
+                        },
+                        d = handler.wait(ApprovalRequest {
+                            call_id: call_id.clone(),
+                            name: name.clone(),
+                            capabilities: prepared.capabilities.clone(),
+                        }, params.cancel.clone()) => d,
+                    };
+                    match approval_decision {
+                        ApprovalDecision::Approved => {
+                            gated.push(Gated::Allowed(tool.clone(), prepared))
+                        }
+                        ApprovalDecision::Denied { reason } => {
+                            gated.push(Gated::Finished(ToolResultPayload {
+                                call_id,
+                                is_error: true,
+                                text: format!("权限拒绝: {reason}"),
+                            }))
+                        }
+                    }
+                }
+            }
         }
+
+        // Execution phase: parallel when every allowed call is parallel-safe
+        // and there is more than one; sequential otherwise (spec §8.4).
+        let mut slots: Vec<Option<ToolResultPayload>> = Vec::with_capacity(gated.len());
+        let mut allowed: Vec<(Arc<dyn Tool>, PreparedToolCall)> = Vec::new();
+        let mut allowed_indices: Vec<usize> = Vec::new();
+        for (i, g) in gated.into_iter().enumerate() {
+            match g {
+                Gated::Finished(payload) => slots.push(Some(payload)),
+                Gated::Allowed(tool, prepared) => {
+                    allowed_indices.push(i);
+                    allowed.push((tool, prepared));
+                    slots.push(None);
+                }
+            }
+        }
+
+        if allowed.len() > 1
+            && allowed
+                .iter()
+                .all(|(tool, _)| tool.spec().concurrency == Concurrency::ParallelSafe)
+        {
+            let futures = allowed.iter().map(|(tool, prepared)| {
+                execute_prepared(params, seq, tool.clone(), prepared.clone())
+            });
+            let executed = join_all(futures).await;
+            for (slot, payload) in allowed_indices.into_iter().zip(executed) {
+                slots[slot] = Some(payload);
+            }
+        } else {
+            for (i, (tool, prepared)) in allowed.into_iter().enumerate() {
+                if params.cancel.is_cancelled() {
+                    slots[allowed_indices[i]] = Some(ToolResultPayload {
+                        call_id: prepared.call_id,
+                        is_error: true,
+                        text: CANCELLED_BEFORE_START_TEXT.into(),
+                    });
+                    continue;
+                }
+                slots[allowed_indices[i]] =
+                    Some(execute_prepared(params, seq, tool, prepared).await);
+            }
+        }
+
+        let results: Vec<ToolResultPayload> = slots
+            .into_iter()
+            .map(|slot| slot.expect("every slot filled by gate or execution phase"))
+            .collect();
 
         if let Err(reason) = params.hooks.on_tool_results(&results).await {
             return LoopOutcome::Failed {
@@ -348,7 +517,50 @@ async fn drive_turns(
                 messages: std::mem::take(produced),
             };
         }
+
+        match drain_steer(params, seq, &mut chain).await {
+            Err(reason) => {
+                return LoopOutcome::Failed {
+                    reason,
+                    messages: std::mem::take(produced),
+                }
+            }
+            Ok(items) if !items.is_empty() => continue,
+            Ok(_) => {}
+        }
     }
+}
+
+/// Drains steer input at a safe point (§7): a single drain per call site. If
+/// items were injected, they are appended as user messages and the caller
+/// should start the next turn; an empty result means no steering input.
+async fn drain_steer(
+    params: &LoopParams,
+    seq: &Arc<AtomicU64>,
+    chain: &mut Vec<ModelMessage>,
+) -> Result<Vec<String>, RunFailureReason> {
+    let Some(steer) = params.steer.as_ref() else {
+        return Ok(Vec::new());
+    };
+    let items = steer.pending().await;
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    params.hooks.on_steer_applied(&items).await?;
+    for item in &items {
+        chain.push(ModelMessage::User {
+            blocks: vec![ContentBlock::Text { text: item.clone() }],
+        });
+    }
+    emit(
+        params,
+        seq,
+        RealtimeEvent::SteerInjected {
+            count: items.len() as u32,
+        },
+    )
+    .await;
+    Ok(items)
 }
 
 enum StreamOutcome {
@@ -418,39 +630,13 @@ fn to_realtime(event: &ProviderEvent) -> Option<RealtimeEvent> {
     }
 }
 
-async fn execute_tool(
+async fn execute_prepared(
     params: &LoopParams,
     seq: &Arc<AtomicU64>,
-    turn_id: &TurnId,
-    call_id: ToolCallId,
-    name: &str,
-    arguments: serde_json::Value,
+    tool: Arc<dyn Tool>,
+    prepared: crate::tool::PreparedToolCall,
 ) -> ToolResultPayload {
-    let Some(tool) = params.tools.iter().find(|t| t.spec().name == name) else {
-        return ToolResultPayload {
-            call_id,
-            is_error: true,
-            text: format!("unknown tool: {name}"),
-        };
-    };
-
-    let context = ToolContext {
-        session_id: params.session_id.clone(),
-        run_id: params.run_id.clone(),
-        turn_id: turn_id.clone(),
-        call_id: call_id.clone(),
-    };
-
-    let prepared = match tool.prepare(arguments, &context).await {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            return ToolResultPayload {
-                call_id,
-                is_error: true,
-                text: format!("prepare failed: {error}"),
-            }
-        }
-    };
+    let call_id = prepared.call_id.clone();
 
     let (progress_tx, mut progress_rx) = mpsc::channel::<ToolProgress>(16);
     let exec = ToolExecutionContext {

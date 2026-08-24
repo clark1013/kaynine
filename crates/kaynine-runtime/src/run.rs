@@ -601,6 +601,9 @@ fn spawn_run_task(
             max_turns: request.max_turns,
             hooks: hooks.clone(),
             cancel_grace: CANCEL_GRACE,
+            policy: std::sync::Arc::new(kaynine_core::policy::AllowAllPolicy),
+            approval: None,
+            steer: None,
         };
 
         let loop_join = tokio::spawn(run_agent_loop(params));
