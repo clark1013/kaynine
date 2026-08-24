@@ -127,6 +127,16 @@ async fn openai_request_body_structure() {
     assert!(events.contains(&ProviderEvent::ResponseStarted));
 }
 
+#[test]
+fn openai_empty_system_prompt_omits_instructions() {
+    let provider = OpenAiProvider::new("http://127.0.0.1:1").unwrap();
+    let mut request = sample_request();
+    request.system_prompt = String::new();
+    let body = provider.serialize_request(&request).unwrap();
+    assert!(body.get("instructions").is_none());
+    assert_eq!(body["model"], json!("gpt-4o"));
+}
+
 #[tokio::test]
 async fn openai_text_stream_maps_to_provider_events() {
     let server = MockServer::start().await;

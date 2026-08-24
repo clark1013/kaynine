@@ -62,6 +62,9 @@ impl ProviderHttpClient {
         let base_url = reqwest::Url::parse(base_url)
             .map_err(|e| ProviderError::InvalidRequest(format!("invalid base url: {e}")))?;
         let client = reqwest::Client::builder()
+            // Connect-only timeout: an unreachable gateway fails fast without
+            // capping long-running streaming responses.
+            .connect_timeout(std::time::Duration::from_secs(10))
             .build()
             .map_err(|e| ProviderError::Network(format!("client init: {e}")))?;
         Ok(Self {

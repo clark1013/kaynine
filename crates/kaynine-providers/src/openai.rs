@@ -116,10 +116,12 @@ impl OpenAiProvider {
 
         let mut body = json!({
             "model": request.model.as_ref(),
-            "instructions": request.system_prompt,
             "stream": true,
             "input": input,
         });
+        if !request.system_prompt.is_empty() {
+            body["instructions"] = json!(request.system_prompt);
+        }
 
         if !request.tools.is_empty() {
             body["tools"] = Value::Array(request.tools.iter().map(serialize_tool).collect());

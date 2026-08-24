@@ -194,15 +194,13 @@ impl OpenAiCompatibleProvider {
 }
 
 fn serialize_tool_result(result: &ToolResultPayload) -> Value {
-    let mut msg = json!({
+    // No vendor-internal marker for is_error: error semantics are carried by
+    // the plain text content and the surrounding conversation context.
+    json!({
         "role": "tool",
         "tool_call_id": result.call_id.as_ref(),
         "content": result.text,
-    });
-    if result.is_error {
-        msg["kaynine_is_error"] = json!(true);
-    }
-    msg
+    })
 }
 
 fn serialize_tool(tool: &kaynine_core::tool::ToolSpec) -> Value {
@@ -219,9 +217,31 @@ fn serialize_tool(tool: &kaynine_core::tool::ToolSpec) -> Value {
 /// Adapter state for chunked tool-call assembly and completion handling.
 #[derive(Default)]
 struct StreamState {
-    /// Tool-call indices already announced via ToolCallStarted.
-    seen_tool_calls: Vec<u64>,
+    /// Adapter-side block id allocator plus a map from (kind, wire index) to
+    /// the allocated block id. Text deltas use wire "block 0" and tool_calls
+    /// use a 0-based tool index, so the two namespaces collide; distinct
+    /// sequential ids keep the core assembler happy (strictly increasing new
+    /// blocks, no kind mismatches).
+    next_block: u32,
+    block_ids: std::collections::HashMap<(u8, u64), u32>,
+    /// Chat Completions has no stream-start event; synthesize
+    /// ResponseStarted on the first chunk so the core assembler sees it.
+    started: bool,
     finish_reason: Option<String>,
+}
+
+/// Wire-index namespaces that must not collide.
+const KIND_TEXT: u8 = 0;
+const KIND_TOOL: u8 = 1;
+
+impl StreamState {
+    fn block_for(&mut self, kind: u8, wire_index: u64) -> u32 {
+        *self.block_ids.entry((kind, wire_index)).or_insert_with(|| {
+            let id = self.next_block;
+            self.next_block += 1;
+            id
+        })
+    }
 }
 
 fn map_finish_reason(reason: &str) -> FinishReason {
@@ -244,6 +264,10 @@ fn map_event(
         return Ok(Vec::new());
     };
     let mut events = Vec::new();
+    if !state.started {
+        state.started = true;
+        events.push(ProviderEvent::ResponseStarted);
+    }
 
     if let Some(err) = chunk.get("error") {
         let message = err
@@ -265,7 +289,7 @@ fn map_event(
                 if let Some(content) = delta.get("content").and_then(Value::as_str) {
                     if !content.is_empty() {
                         events.push(ProviderEvent::TextDelta {
-                            block: 0,
+                            block: state.block_for(KIND_TEXT, 0),
                             text: content.to_string(),
                         });
                     }
@@ -273,10 +297,10 @@ fn map_event(
                 if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
                     for call in calls {
                         let index = call.get("index").and_then(Value::as_u64).unwrap_or(0);
-                        if !state.seen_tool_calls.contains(&index) {
-                            state.seen_tool_calls.push(index);
+                        if !state.block_ids.contains_key(&(KIND_TOOL, index)) {
+                            let block = state.block_for(KIND_TOOL, index);
                             events.push(ProviderEvent::ToolCallStarted {
-                                block: index as u32,
+                                block,
                                 id: call
                                     .get("id")
                                     .and_then(Value::as_str)
@@ -294,7 +318,7 @@ fn map_event(
                         {
                             if !args.is_empty() {
                                 events.push(ProviderEvent::ToolCallArgumentsDelta {
-                                    block: index as u32,
+                                    block: state.block_for(KIND_TOOL, index),
                                     json: args.to_string(),
                                 });
                             }
@@ -530,7 +554,24 @@ mod tests {
             .await;
 
         let events = collect_stream(&provider, request).await.unwrap();
-        assert!(events.is_empty()); // empty delta produces nothing
+        // The empty delta carries no content; only the synthetic start.
+        assert_eq!(events, vec![ProviderEvent::ResponseStarted]);
+    }
+
+    #[test]
+    fn compatible_tool_result_no_vendor_fields() {
+        let provider =
+            OpenAiCompatibleProvider::new("", "http://127.0.0.1:1", overrides()).unwrap();
+        let body = provider.serialize_request(&sample_request()).unwrap();
+        // is_error is NOT serialized as a vendor-internal field.
+        assert!(!body.to_string().contains("kaynine_is_error"));
+        let tool_msg = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "tool")
+            .unwrap();
+        assert_eq!(tool_msg.as_object().unwrap().len(), 3); // role, tool_call_id, content
     }
 
     #[tokio::test]
@@ -619,6 +660,48 @@ mod tests {
                 finish_reason: FinishReason::Stop
             })
         );
+    }
+
+    #[tokio::test]
+    async fn compatible_mixed_text_and_tool_stream_assembles() {
+        // Text (wire "block 0") followed by tool_calls (wire index 0) collide
+        // in the naive mapping; adapter-side block ids must keep them apart.
+        let server = MockServer::start().await;
+        let provider = OpenAiCompatibleProvider::new("", &server.uri(), overrides()).unwrap();
+        let mut request = sample_request();
+        request.tools = vec![];
+        request.reasoning = ReasoningLevel::Off;
+
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(sse_response(&[
+                r#"{"choices":[{"delta":{"content":"Let me check"}}]}"#,
+                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-7","function":{"name":"get_weather","arguments":"{\"city\":"}}]}}]}"#,
+                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"SF\"}"}}]}}]}"#,
+                r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+                "[DONE]",
+            ]))
+            .mount(&server)
+            .await;
+
+        let events = collect_stream(&provider, request).await.unwrap();
+        let mut assembler = kaynine_core::assembler::ResponseAssembler::new();
+        for event in events {
+            assembler.push(event).expect("assembly must succeed");
+        }
+        let assembled = assembler.finalize();
+        let kaynine_core::assembler::Assembled::Complete {
+            blocks,
+            finish_reason,
+            ..
+        } = assembled
+        else {
+            panic!("expected Complete, got {assembled:?}");
+        };
+        assert_eq!(finish_reason, FinishReason::Stop);
+        assert_eq!(blocks.len(), 2);
+        assert!(matches!(&blocks[0], ContentBlock::Text { text } if text == "Let me check"));
+        assert!(matches!(&blocks[1], ContentBlock::ToolCall { name, .. } if name == "get_weather"));
     }
 
     #[tokio::test]
