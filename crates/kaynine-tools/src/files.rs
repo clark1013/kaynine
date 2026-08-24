@@ -1,6 +1,11 @@
 //! Sandboxed file tools (SPEC §3.5, §14.5): `read_file` / `write_file`
 //! confined to a root directory via lexical path normalization, with
 //! atomic write (temp file + rename) semantics.
+//!
+//! Limitation: containment is purely lexical — a symlink inside the root
+//! that points outside it is followed on read/write. Hosts exposing the
+//! root to untrusted content should keep symlinks out of it (or wrap this
+//! pack with a Policy that denies symlinks).
 
 use kaynine_core::error::ToolError;
 use kaynine_core::tool::{
