@@ -121,6 +121,7 @@ fn start_request(provider: Arc<FakeProvider>, tools: Vec<Arc<dyn Tool>>) -> Star
         max_turns: Some(4),
         policy: std::sync::Arc::new(kaynine_core::policy::AllowAllPolicy),
         approval_timeout: None,
+        prompt: None,
     }
 }
 
@@ -982,4 +983,32 @@ async fn steer_without_active_run_rejected() {
         .await
         .unwrap_err();
     assert_eq!(error, KaynineError::InvalidRequest);
+}
+
+#[tokio::test]
+async fn start_run_with_composer_uses_rendered_system_prompt() {
+    let (runtime, store, sid, _db) = setup().await;
+    let provider = Arc::new(FakeProvider::new(caps()));
+    provider.push_events(text_events("好"));
+    let composer = Arc::new(kaynine_core::prompt::PromptComposer::new(
+        vec![Arc::new(kaynine_core::testing::StaticLayer::new(
+            "assistant",
+            100,
+            Some("你是测试助手"),
+        ))],
+        Vec::new(),
+    ));
+    let mut request = start_request(provider.clone(), vec![]);
+    request.prompt = Some(composer);
+    let accepted = runtime.start_run(request).await.expect("start run");
+    wait_until_idle(&runtime, &sid, accepted.revision).await;
+    let run = store
+        .get_run(&accepted.run_id)
+        .await
+        .unwrap()
+        .expect("run record");
+    assert_eq!(run.state, RunState::Completed);
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].system_prompt.contains("你是测试助手"));
 }

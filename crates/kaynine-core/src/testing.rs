@@ -1,9 +1,10 @@
-use crate::error::{CredentialError, ProviderError, ToolError};
+use crate::error::{CredentialError, PromptError, ProviderError, ToolError};
 use crate::ids::{ModelId, ProviderId};
 use crate::policy::{
     ApprovalDecision, ApprovalHandler, ApprovalRequest, Decision, Policy, PolicyRequest,
     SteerSource,
 };
+use crate::prompt::{PromptContext, PromptFragment, PromptLayer};
 use crate::provider::{
     CredentialProvider, CredentialRequest, Credentials, ModelCapabilities, ModelProvider,
     ModelRequest, ProviderEvent, ProviderStream, TokenCounter, TokenMeasurement,
@@ -359,6 +360,65 @@ impl ApprovalHandler for ScriptedApproval {
         } else {
             self.decision.clone()
         }
+    }
+}
+
+/// PromptLayer rendering fixed content (None → skipped fragment). For tests.
+pub struct StaticLayer {
+    pub id: String,
+    pub priority: i32,
+    pub content: Option<String>,
+}
+
+impl StaticLayer {
+    pub fn new(id: &str, priority: i32, content: Option<&str>) -> Self {
+        Self {
+            id: id.into(),
+            priority,
+            content: content.map(str::to_string),
+        }
+    }
+}
+
+#[async_trait]
+impl PromptLayer for StaticLayer {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn priority(&self) -> i32 {
+        self.priority
+    }
+
+    async fn render(
+        &self,
+        _context: &PromptContext,
+    ) -> Result<Option<PromptFragment>, PromptError> {
+        Ok(self
+            .content
+            .clone()
+            .map(|content| PromptFragment { content }))
+    }
+}
+
+/// PromptLayer that always fails to render. For tests.
+pub struct FailingLayer;
+
+#[async_trait]
+impl PromptLayer for FailingLayer {
+    fn id(&self) -> &str {
+        "failing"
+    }
+
+    fn priority(&self) -> i32 {
+        0
+    }
+
+    async fn render(
+        &self,
+        _context: &PromptContext,
+    ) -> Result<Option<PromptFragment>, PromptError> {
+        Err(PromptError::Render("layer exploded".into()))
     }
 }
 

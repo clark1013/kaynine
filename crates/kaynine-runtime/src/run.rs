@@ -270,6 +270,7 @@ async fn start_run(
         tracing::error!(?error, command_id = %command.command_id, "start_run command result write failed");
     }
 
+    let definition_id = session.definition_id.clone();
     let cancel = CancellationToken::new();
     let steer_queue = SteerQueue::new();
     let approval_shared = Arc::new(ApprovalShared::default());
@@ -284,6 +285,7 @@ async fn start_run(
         model.clone(),
         reasoning,
         user_entry.entry_id.clone(),
+        definition_id,
         steer_queue.clone(),
         approval_shared.clone(),
         cancel.clone(),
@@ -766,6 +768,7 @@ fn spawn_run_task(
     model: ModelId,
     reasoning: ReasoningLevel,
     user_entry_id: EntryId,
+    definition_id: String,
     steer_queue: Arc<SteerQueue>,
     approval_shared: Arc<ApprovalShared>,
     cancel: CancellationToken,
@@ -838,6 +841,9 @@ fn spawn_run_task(
             generation: GenerationOptions::default(),
             capabilities: request.capabilities,
             system_prompt: request.system_prompt.clone(),
+            prompt: request.prompt.clone(),
+            skills: None,
+            definition_id,
             history,
             provider_options: serde_json::Value::Null,
             budget: request.budget,
