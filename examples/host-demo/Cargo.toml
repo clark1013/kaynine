@@ -6,8 +6,10 @@ license = "UNLICENSED"
 
 [dependencies]
 kaynine-core = { path = "../../crates/kaynine-core" }
+kaynine-providers = { path = "../../crates/kaynine-providers" }
 kaynine-runtime = { path = "../../crates/kaynine-runtime" }
 kaynine-store = { path = "../../crates/kaynine-store" }
+async-trait = "0.1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 uuid = { version = "1", features = ["v4"] }

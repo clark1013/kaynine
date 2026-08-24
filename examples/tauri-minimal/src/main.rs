@@ -21,13 +21,21 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager};
 
-struct StaticCredentials;
+struct EnvCredentials;
 
 #[async_trait::async_trait]
-impl CredentialProvider for StaticCredentials {
+impl CredentialProvider for EnvCredentials {
     async fn resolve(&self, _request: CredentialRequest) -> Result<Credentials, CredentialError> {
-        // The gateway in front of KAYNINE_BASE_URL handles auth in this demo.
-        Ok(Credentials::default())
+        // KAYNINE_API_KEY / DEEPSEEK_API_KEY becomes the bearer token; without
+        // a key the gateway in front of KAYNINE_BASE_URL is expected to
+        // handle auth itself (e.g. a local proxy).
+        let key = std::env::var("KAYNINE_API_KEY")
+            .or_else(|_| std::env::var("DEEPSEEK_API_KEY"))
+            .ok();
+        Ok(Credentials {
+            bearer: key,
+            headers: Vec::new(),
+        })
     }
 }
 
@@ -107,6 +115,10 @@ async fn create_session(app: tauri::State<'_, App>) -> Result<String, String> {
 async fn start_run(handle: AppHandle, app: tauri::State<'_, App>, input: String) -> Result<String, String> {
     let session = app.current_session()?;
     let branch = app.main_branch(&session).await?;
+    // Subscribe BEFORE start_run: a fast-failing run (auth error, bad model
+    // id) emits all its events within milliseconds, and a subscription taken
+    // afterwards would miss every one of them.
+    let mut subscription = app.runtime.watch_session(&session).await.map_err(e)?;
     let provider = provider()?;
     let pack = FileTools::new(app.root.clone());
     let tools: Vec<Arc<dyn Tool>> = vec![pack.read_file_tool(), pack.write_file_tool()];
@@ -122,7 +134,7 @@ async fn start_run(handle: AppHandle, app: tauri::State<'_, App>, input: String)
         system_prompt: "kaynine tauri demo".into(),
         provider: provider.clone(),
         token_counter: provider,
-        credentials: Arc::new(StaticCredentials),
+        credentials: Arc::new(EnvCredentials),
         tools,
         budget: BudgetPolicy::default(),
         max_turns: Some(16),
@@ -137,12 +149,7 @@ async fn start_run(handle: AppHandle, app: tauri::State<'_, App>, input: String)
 
     // Forward session events to the webview until the run reaches a terminal
     // state (v0.1 minimal: broadcast emitter, no per-window channel).
-    let runtime_sessions = app.runtime.clone();
-    let forward_session = session.clone();
     tauri::async_runtime::spawn(async move {
-        let Ok(mut subscription) = runtime_sessions.watch_session(&forward_session).await else {
-            return;
-        };
         loop {
             match subscription.next().await {
                 Some(SubscriptionItem::Event(envelope)) => {

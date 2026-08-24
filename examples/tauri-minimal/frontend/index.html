@@ -34,24 +34,34 @@
         document.getElementById("log").appendChild(li);
       };
       document.getElementById("create").onclick = async () => {
-        const sid = await invoke("create_session");
-        document.getElementById("session").textContent = sid;
-        log("session: " + sid);
+        try {
+          const sid = await invoke("create_session");
+          document.getElementById("session").textContent = sid;
+          log("session: " + sid);
+        } catch (err) { log("ERROR create_session: " + err); }
       };
       document.getElementById("send").onclick = async () => {
         const input = document.getElementById("prompt").value;
         if (!input) return;
-        const runId = await invoke("start_run", { input });
-        log("run started: " + runId);
+        try {
+          const runId = await invoke("start_run", { input });
+          log("run started: " + runId);
+        } catch (err) { log("ERROR start_run: " + err); }
       };
       document.getElementById("fork").onclick = async () => {
         const entryId = document.getElementById("entry").value;
         if (!entryId) return;
-        const result = await invoke("fork_at", { entryId });
-        log("forked: " + JSON.stringify(result));
+        try {
+          const result = await invoke("fork_at", { entryId });
+          log("forked: " + JSON.stringify(result));
+        } catch (err) { log("ERROR fork_at: " + err); }
       };
       await listen("run-event", (event) => {
-        log(JSON.stringify(event.payload));
+        const p = event.payload || {};
+        const ev = p.event || {};
+        if (ev.kind === "TextDelta") { log("△ " + ev.text); return; }
+        if (ev.kind === "RunFailed") { log("✗ RunFailed: " + JSON.stringify(ev.reason)); return; }
+        log(JSON.stringify(p));
       });
     </script>
   </body>

@@ -20,6 +20,155 @@ use kaynine_store::sqlite::SqliteStore;
 use std::sync::Arc;
 use std::time::Duration;
 
+struct EnvCredentials;
+
+#[async_trait::async_trait]
+impl kaynine_core::provider::CredentialProvider for EnvCredentials {
+    async fn resolve(
+        &self,
+        _request: kaynine_core::provider::CredentialRequest,
+    ) -> Result<kaynine_core::provider::Credentials, kaynine_core::error::CredentialError> {
+        let key = std::env::var("KAYNINE_API_KEY")
+            .or_else(|_| std::env::var("DEEPSEEK_API_KEY"))
+            .unwrap_or_default();
+        Ok(kaynine_core::provider::Credentials {
+            bearer: if key.is_empty() { None } else { Some(key) },
+            headers: Vec::new(),
+        })
+    }
+}
+
+/// Real-API mode (KAYNINE_BASE_URL set): one live streaming run against an
+/// OpenAI-compatible endpoint with every realtime event printed to stdout.
+async fn real_api_mode() -> Result<(), Box<dyn std::error::Error>> {
+    let base = std::env::var("KAYNINE_BASE_URL")?;
+    let model = std::env::var("KAYNINE_MODEL").unwrap_or_else(|_| "demo".into());
+    let input = std::env::var("KAYNINE_TEST_INPUT")
+        .unwrap_or_else(|_| "用一句话介绍你自己".into());
+    let keyed = std::env::var("KAYNINE_API_KEY")
+        .or_else(|_| std::env::var("DEEPSEEK_API_KEY"))
+        .is_ok();
+    println!("[real] base={base} model={model} api_key_set={keyed}");
+
+    let db = std::env::temp_dir().join(format!("kaynine-real-{}.db", uuid::Uuid::new_v4()));
+    let store = Arc::new(SqliteStore::open(&db)?);
+    let runtime = AgentRuntime::new(store.clone());
+    let sid = SessionId::from(format!("real-{}", uuid::Uuid::new_v4()));
+    runtime
+        .create_session(CreateSessionRequest {
+            command: None,
+            session_id: sid.clone(),
+            definition_id: "demo".into(),
+            definition_version: 1,
+            default_model: ModelId::from(model.clone()),
+            metadata: serde_json::json!({}),
+        })
+        .await?;
+    let branches = runtime.list_branches(&sid).await?;
+    let branch = branches.first().ok_or("no default branch")?.branch_id.clone();
+
+    // Subscribe BEFORE start_run so no event can be missed.
+    let mut subscription = runtime.watch_session(&sid).await?;
+
+    let overrides = serde_json::json!({
+        model.clone(): {
+            "context_tokens": 128_000,
+            "max_output_tokens": 8_192,
+            "supports_tools": true,
+            "supports_images": false,
+            "supports_reasoning": true,
+        }
+    });
+    let provider = Arc::new(
+        kaynine_providers::openai_compatible::OpenAiCompatibleProvider::new(
+            "openai-compatible",
+            &base,
+            overrides,
+        )?,
+    );
+    let accepted = runtime
+        .start_run(StartRunRequest {
+            command_id: format!("cmd-{}", uuid::Uuid::new_v4()),
+            session_id: sid.clone(),
+            branch_id: branch.clone(),
+            content: vec![ContentBlock::Text { text: input }],
+            model_override: Some(ModelId::from(model.clone())),
+            reasoning_override: None,
+            capabilities: ModelCapabilities {
+                context_tokens: 128_000,
+                max_output_tokens: 8_192,
+                supports_tools: true,
+                supports_images: false,
+                supports_reasoning: true,
+            },
+            system_prompt: "你是 kaynine 的真实 API 测试助手".into(),
+            provider: provider.clone(),
+            token_counter: provider,
+            credentials: Arc::new(EnvCredentials),
+            tools: Vec::new(),
+            budget: BudgetPolicy::default(),
+            max_turns: Some(8),
+            policy: Arc::new(AllowAllPolicy),
+            approval_timeout: None,
+            prompt: None,
+            compaction: None,
+            compaction_selector: None,
+        })
+        .await?;
+    println!("[real] run {} accepted", accepted.run_id);
+
+    let mut streamed = String::new();
+    let mut text_delta_count = 0usize;
+    let outcome = tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            match subscription.next().await {
+                Some(SubscriptionItem::Snapshot(_)) => println!("[event] Snapshot"),
+                Some(SubscriptionItem::ResyncRequired) => println!("[event] ResyncRequired"),
+                Some(SubscriptionItem::Event(envelope)) => match &envelope.payload {
+                    RealtimeEvent::RunStarted => println!("[event] RunStarted rev={}", envelope.revision),
+                    RealtimeEvent::TurnStarted { turn } => println!("[event] TurnStarted turn={turn}"),
+                    RealtimeEvent::TextDelta { text, .. } => {
+                        text_delta_count += 1;
+                        streamed.push_str(text);
+                    }
+                    RealtimeEvent::ReasoningDelta { .. } => {}
+                    RealtimeEvent::UsageUpdated { usage } => println!(
+                        "[event] UsageUpdated in={} out={}",
+                        usage.input_tokens, usage.output_tokens
+                    ),
+                    RealtimeEvent::TurnCompleted { finish_reason } => {
+                        println!("[event] TurnCompleted finish={finish_reason:?}")
+                    }
+                    RealtimeEvent::RunCompleted => return Ok::<(), String>(()),
+                    RealtimeEvent::RunFailed { reason } => return Err(format!("{reason:?}")),
+                    RealtimeEvent::RunCancelled => return Err("run cancelled".into()),
+                    _ => {}
+                },
+                None => return Err("subscription closed".into()),
+            }
+        }
+    })
+    .await;
+    match outcome {
+        Ok(Ok(())) => {}
+        Ok(Err(reason)) => return Err(format!("RunFailed: {reason}").into()),
+        Err(_) => return Err("timeout (120s) waiting for run terminal".into()),
+    }
+    println!("[real] TextDelta x{text_delta_count}: {streamed}");
+    let snapshot = runtime.get_snapshot(&sid).await?;
+    println!(
+        "[real] final revision={}, chain.len()={}",
+        snapshot.current_revision,
+        snapshot.chains[&branch].len()
+    );
+    runtime.shutdown(Duration::from_secs(2)).await?;
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
+    }
+    println!("REAL RUN OK");
+    Ok(())
+}
+
 fn caps() -> ModelCapabilities {
     ModelCapabilities {
         context_tokens: 200_000,
@@ -66,7 +215,12 @@ fn main() {
         .enable_all()
         .build()
         .expect("tokio runtime");
-    if let Err(e) = rt.block_on(run()) {
+    let result = if std::env::var("KAYNINE_BASE_URL").is_ok() {
+        rt.block_on(real_api_mode())
+    } else {
+        rt.block_on(run())
+    };
+    if let Err(e) = result {
         eprintln!("ACCEPTANCE FAILED: {e:?}");
         std::process::exit(1);
     }
