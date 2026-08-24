@@ -690,6 +690,78 @@ async fn recovery_closes_dangling_tool_call_in_chain() {
     assert!(kaynine_core::chain::project_and_validate(&messages).is_ok());
 }
 
+#[tokio::test]
+async fn recovered_multi_call_chain_validates() {
+    // Crash scene with an assistant carrying TWO tool calls: recovery
+    // synthesizes one ToolResult entry per call, so the chain is
+    // [user, assistant(c1,c2), toolresult(c1), toolresult(c2)] — which must
+    // pass project_and_validate as one logical batch (spec §6.3).
+    let store = new_session_with_lease().await;
+    let assistant_two_calls = EntryRecord {
+        entry_id: EntryId::from("a1"),
+        parent_entry_id: Some(EntryId::from("e0")),
+        message: Message::Assistant {
+            blocks: vec![
+                kaynine_core::message::ContentBlock::ToolCall {
+                    id: ToolCallId::from("call-1"),
+                    name: "bash".to_string(),
+                    arguments: serde_json::json!({}),
+                },
+                kaynine_core::message::ContentBlock::ToolCall {
+                    id: ToolCallId::from("call-2"),
+                    name: "bash".to_string(),
+                    arguments: serde_json::json!({}),
+                },
+            ],
+            finish_reason: kaynine_core::message::FinishReason::Stop,
+            truncated: false,
+        },
+    };
+    store
+        .append_events(
+            &session_id(),
+            0,
+            &owner(),
+            vec![
+                AuthoritativeEvent::UserMessageAccepted {
+                    entry: user_entry("e0", None),
+                },
+                AuthoritativeEvent::AssistantMessagePersisted {
+                    entry: assistant_two_calls,
+                },
+                AuthoritativeEvent::RunStarted {
+                    run: run_record(RunState::Running),
+                },
+                AuthoritativeEvent::ToolCallPlanned {
+                    call: tool_call_with("call-1"),
+                },
+                AuthoritativeEvent::ToolCallPlanned {
+                    call: tool_call_with("call-2"),
+                },
+            ],
+            vec![],
+        )
+        .await
+        .expect("append");
+    store.raw_exec("UPDATE tool_calls SET state = 'Executing' WHERE call_id = 'call-2'");
+
+    let report = store
+        .recover_session(&session_id(), &owner())
+        .await
+        .expect("recover");
+    assert_eq!(
+        report.synthesized_results,
+        vec![ToolCallId::from("call-1"), ToolCallId::from("call-2")]
+    );
+
+    let branches = store.list_branches(&session_id()).await.expect("branches");
+    let head = branches[0].head_entry_id.clone().expect("head");
+    let chain = store.load_chain(&head).await.expect("chain");
+    assert_eq!(chain.len(), 4);
+    let messages: Vec<Message> = chain.iter().map(|e| e.message.clone()).collect();
+    assert!(kaynine_core::chain::project_and_validate(&messages).is_ok());
+}
+
 // ---------- Task 4: command idempotency, blobs, fork ----------
 
 #[tokio::test]
