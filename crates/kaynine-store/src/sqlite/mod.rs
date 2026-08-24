@@ -30,6 +30,31 @@ impl SqliteStore {
         })
     }
 
+    /// Product-side management of persisted policy grants (SPEC §8.3): there
+    /// is no authoritative session event for grants, so the product writes
+    /// them directly. Payload contract (see runtime::GrantPolicy):
+    /// `{"grant_id", "namespace", "capability": <Capability serde>}`.
+    pub async fn insert_grant(
+        &self,
+        grant_id: &str,
+        namespace: &str,
+        payload: serde_json::Value,
+    ) -> Result<(), KaynineError> {
+        let inner = self.inner.clone();
+        let grant_id = grant_id.to_string();
+        let namespace = namespace.to_string();
+        run_blocking(inner, move |conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO policy_grants (grant_id, namespace, payload) \
+                 VALUES (?1, ?2, ?3)",
+                rusqlite::params![grant_id, namespace, payload.to_string()],
+            )
+            .map_err(connection::store_err)?;
+            Ok(())
+        })
+        .await
+    }
+
     #[cfg(test)]
     pub(crate) fn raw_exec(&self, sql: &str) {
         let conn = self.inner.lock().expect("connection mutex poisoned");
@@ -159,6 +184,31 @@ impl SessionStore for SqliteStore {
         let session_id = session_id.clone();
         run_blocking(inner, move |conn| {
             connection::list_steers(conn, &session_id)
+        })
+        .await
+    }
+
+    async fn list_grants(&self, namespace: &str) -> Result<Vec<serde_json::Value>, KaynineError> {
+        let inner = self.inner.clone();
+        let namespace = namespace.to_string();
+        run_blocking(inner, move |conn| {
+            let mut stmt = conn
+                .prepare("SELECT payload FROM policy_grants WHERE namespace = ?1")
+                .map_err(connection::store_err)?;
+            let rows = stmt
+                .query_map([&namespace], |row| row.get::<_, String>(0))
+                .map_err(connection::store_err)?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(connection::store_err)?
+                .into_iter()
+                .map(|payload| {
+                    serde_json::from_str(&payload).map_err(|e| {
+                        kaynine_core::error::KaynineError::Store(
+                            kaynine_core::error::StoreError::Internal(e.to_string()),
+                        )
+                    })
+                })
+                .collect()
         })
         .await
     }

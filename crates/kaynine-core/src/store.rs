@@ -274,6 +274,12 @@ pub trait SessionStore: Send + Sync {
     async fn list_tool_calls(&self, run_id: &RunId) -> Result<Vec<ToolCallRecord>, KaynineError>;
     async fn get_run(&self, run_id: &RunId) -> Result<Option<RunRecord>, KaynineError>;
     async fn list_steers(&self, session_id: &SessionId) -> Result<Vec<SteerRecord>, KaynineError>;
+    /// Reads the payload of every persisted policy grant in `namespace`
+    /// (SPEC §8.3 grant layer). Grants are written by the product layer, not
+    /// by session events. Stores without a grants table return empty.
+    async fn list_grants(&self, _namespace: &str) -> Result<Vec<serde_json::Value>, KaynineError> {
+        Ok(Vec::new())
+    }
     async fn append_events(
         &self,
         session_id: &SessionId,
