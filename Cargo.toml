@@ -7,6 +7,7 @@ members = [
     "crates/kaynine-store",
     "crates/kaynine-tools",
 ]
+exclude = ["examples/host-demo", "examples/tauri-minimal"]
 
 [workspace.package]
 version = "0.1.0"

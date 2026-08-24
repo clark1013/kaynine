@@ -1,0 +1,23 @@
+[package]
+name = "kaynine-tauri-minimal"
+version = "0.1.0"
+edition = "2021"
+license = "UNLICENSED"
+build = "build.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+kaynine-core = { path = "../../crates/kaynine-core" }
+kaynine-runtime = { path = "../../crates/kaynine-runtime" }
+kaynine-store = { path = "../../crates/kaynine-store" }
+kaynine-providers = { path = "../../crates/kaynine-providers" }
+kaynine-tools = { path = "../../crates/kaynine-tools" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+async-trait = "0.1"
