@@ -49,6 +49,17 @@ impl SqliteStore {
         conn.query_row(sql, [], |row| row.get(0))
             .expect("raw_string failed")
     }
+
+    #[cfg(test)]
+    pub(crate) fn raw_strings(&self, sql: &str) -> Vec<String> {
+        let conn = self.inner.lock().expect("connection mutex poisoned");
+        let mut stmt = conn.prepare(sql).expect("raw_strings prepare failed");
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .expect("raw_strings query failed");
+        rows.collect::<Result<Vec<_>, _>>()
+            .expect("raw_strings read failed")
+    }
 }
 
 fn lock(

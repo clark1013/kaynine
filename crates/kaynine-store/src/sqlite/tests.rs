@@ -1003,3 +1003,192 @@ async fn steer_queued_and_applied_lifecycle() {
         }
     );
 }
+
+// ---------- Task 7: conformance additions ----------
+
+#[tokio::test]
+async fn event_log_matches_projection() {
+    let store = new_session_with_lease().await;
+    let events = vec![
+        AuthoritativeEvent::UserMessageAccepted {
+            entry: user_entry("e1", None),
+        },
+        AuthoritativeEvent::RunStarted {
+            run: run_record(RunState::Running),
+        },
+        AuthoritativeEvent::ToolCallPlanned {
+            call: tool_call_record(),
+        },
+        AuthoritativeEvent::AssistantMessagePersisted {
+            entry: assistant_with_call("a1", "call-1", Some("e1")),
+        },
+        AuthoritativeEvent::ToolResultRecorded {
+            entry: tool_result_entry("r1", "a1", "call-1", false),
+            call_id: ToolCallId::from("call-1"),
+            synthesized: false,
+        },
+        AuthoritativeEvent::SteerQueued {
+            steer: queued_steer("steer-1"),
+        },
+        AuthoritativeEvent::SteerApplied {
+            steer_id: "steer-1".to_string(),
+            entry: user_entry("s1", Some("r1")),
+        },
+        AuthoritativeEvent::RunTerminal {
+            run_id: RunId::from("run-1"),
+            state: RunState::Completed,
+            failure: None,
+        },
+    ];
+    store
+        .append_events(&session_id(), 0, &owner(), events, vec![])
+        .await
+        .expect("append");
+
+    // Every entry referenced by an entry-carrying event must exist in the
+    // entries projection, and vice versa.
+    let payloads = store.raw_strings("SELECT payload FROM session_events ORDER BY revision");
+    let mut from_events = std::collections::BTreeSet::new();
+    for payload in payloads {
+        let event: AuthoritativeEvent = serde_json::from_str(&payload).expect("event payload");
+        match event {
+            AuthoritativeEvent::UserMessageAccepted { entry }
+            | AuthoritativeEvent::AssistantMessagePersisted { entry }
+            | AuthoritativeEvent::ToolResultRecorded { entry, .. }
+            | AuthoritativeEvent::SteerApplied { entry, .. } => {
+                from_events.insert(entry.entry_id.0);
+            }
+            _ => {}
+        }
+    }
+    let from_projection: std::collections::BTreeSet<String> = store
+        .raw_strings("SELECT entry_id FROM entries")
+        .into_iter()
+        .collect();
+    assert_eq!(from_events, from_projection);
+    assert_eq!(from_events.len(), 4);
+
+    let session = store
+        .get_session(&session_id())
+        .await
+        .expect("session")
+        .unwrap();
+    assert_eq!(
+        session.current_revision,
+        store.raw_scalar("SELECT MAX(revision) FROM session_events") as u64
+    );
+}
+
+#[tokio::test]
+async fn blob_atomic_with_first_reference() {
+    let store = new_session_with_lease().await;
+    let reference = BinaryRef {
+        sha256: "deadbeef".to_string(),
+        byte_len: 4,
+    };
+    let bytes = vec![0xde, 0xad, 0xbe, 0xef];
+    // Blob bytes and the first entry referencing them commit in one call.
+    store
+        .append_events(
+            &session_id(),
+            0,
+            &owner(),
+            vec![AuthoritativeEvent::UserMessageAccepted {
+                entry: EntryRecord {
+                    entry_id: EntryId::from("img-1"),
+                    parent_entry_id: None,
+                    message: Message::User {
+                        blocks: vec![kaynine_core::message::ContentBlock::Image {
+                            media_type: "image/png".to_string(),
+                            data: reference.clone(),
+                        }],
+                    },
+                },
+            }],
+            vec![(reference.clone(), bytes.clone())],
+        )
+        .await
+        .expect("append with blob");
+    assert_eq!(
+        store.load_blob("deadbeef").await.expect("load"),
+        Some(bytes.clone())
+    );
+
+    // A later entry may reference the same content without re-uploading.
+    store
+        .append_events(
+            &session_id(),
+            1,
+            &owner(),
+            vec![AuthoritativeEvent::UserMessageAccepted {
+                entry: EntryRecord {
+                    entry_id: EntryId::from("img-2"),
+                    parent_entry_id: Some(EntryId::from("img-1")),
+                    message: Message::User {
+                        blocks: vec![kaynine_core::message::ContentBlock::Image {
+                            media_type: "image/png".to_string(),
+                            data: reference,
+                        }],
+                    },
+                },
+            }],
+            vec![],
+        )
+        .await
+        .expect("append without blob");
+    assert_eq!(store.raw_scalar("SELECT COUNT(*) FROM blobs"), 1);
+    assert_eq!(
+        store.load_blob("deadbeef").await.expect("load"),
+        Some(bytes)
+    );
+}
+
+#[tokio::test]
+async fn steer_lifecycle_queued_applied_unapplied() {
+    // Queued -> Applied on a live session.
+    let store = new_session_with_lease().await;
+    store
+        .append_events(
+            &session_id(),
+            0,
+            &owner(),
+            vec![
+                AuthoritativeEvent::SteerQueued {
+                    steer: queued_steer("steer-applied"),
+                },
+                AuthoritativeEvent::SteerApplied {
+                    steer_id: "steer-applied".to_string(),
+                    entry: user_entry("e1", None),
+                },
+                AuthoritativeEvent::SteerQueued {
+                    steer: queued_steer("steer-stranded"),
+                },
+            ],
+            vec![],
+        )
+        .await
+        .expect("append");
+    // Simulate a crash before the second steer could be applied.
+    let report = store
+        .recover_session(&session_id(), &owner())
+        .await
+        .expect("recover");
+    assert_eq!(report.unapplied_steers, vec!["steer-stranded".to_string()]);
+
+    let steers = store.list_steers(&session_id()).await.expect("steers");
+    let applied = steers
+        .iter()
+        .find(|s| s.steer_id == "steer-applied")
+        .expect("applied steer");
+    assert_eq!(
+        applied.state,
+        SteerState::Applied {
+            entry_id: EntryId::from("e1")
+        }
+    );
+    let unapplied = steers
+        .iter()
+        .find(|s| s.steer_id == "steer-stranded")
+        .expect("stranded steer");
+    assert_eq!(unapplied.state, SteerState::Unapplied);
+}
