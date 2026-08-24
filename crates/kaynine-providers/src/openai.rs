@@ -20,41 +20,15 @@ use crate::retry::{execute_with_retry, RetryPolicy};
 #[derive(Debug)]
 pub struct OpenAiProvider {
     http: ProviderHttpClient,
+    catalog: crate::catalog::ModelCatalog,
     overrides: Value,
-}
-
-/// Minimal capability catalog; batch B extracts this into `catalog.rs`.
-fn builtin_capabilities(model: &str) -> Option<ModelCapabilities> {
-    let caps = match model {
-        "gpt-4o" => (128_000u32, 16_384u32, true, true, false),
-        "gpt-4.1" | "gpt-4.1-mini" | "gpt-4.1-nano" => (1_000_000, 32_768, true, true, false),
-        "o3" | "o4-mini" => (200_000, 100_000, true, true, true),
-        "gpt-5" | "gpt-5-mini" => (400_000, 128_000, true, true, true),
-        _ => return None,
-    };
-    Some(ModelCapabilities {
-        context_tokens: caps.0,
-        max_output_tokens: caps.1,
-        supports_tools: caps.2,
-        supports_images: caps.3,
-        supports_reasoning: caps.4,
-    })
-}
-
-fn caps_from_value(v: &Value) -> Option<ModelCapabilities> {
-    Some(ModelCapabilities {
-        context_tokens: v.get("context_tokens")?.as_u64()? as u32,
-        max_output_tokens: v.get("max_output_tokens")?.as_u64()? as u32,
-        supports_tools: v.get("supports_tools")?.as_bool()?,
-        supports_images: v.get("supports_images")?.as_bool()?,
-        supports_reasoning: v.get("supports_reasoning")?.as_bool()?,
-    })
 }
 
 impl OpenAiProvider {
     pub fn new(api_base: &str) -> Result<Self, ProviderError> {
         Ok(Self {
             http: ProviderHttpClient::new(api_base)?,
+            catalog: crate::catalog::ModelCatalog::default_catalog(),
             overrides: Value::Null,
         })
     }
@@ -67,24 +41,14 @@ impl OpenAiProvider {
         }
         Ok(Self {
             http: ProviderHttpClient::new(api_base)?,
+            catalog: crate::catalog::ModelCatalog::default_catalog(),
             overrides,
         })
     }
 
     fn resolve_capabilities(&self, model: &ModelId) -> Result<ModelCapabilities, ProviderError> {
-        if let Some(o) = self.overrides.get(model.as_ref()) {
-            return caps_from_value(o).ok_or_else(|| {
-                ProviderError::InvalidRequest(format!(
-                    "invalid capability override for model {}",
-                    model
-                ))
-            });
-        }
-        builtin_capabilities(model.as_ref()).ok_or_else(|| {
-            ProviderError::InvalidRequest(format!(
-                "unknown model {model}, provide capability overrides"
-            ))
-        })
+        self.catalog
+            .resolve(ProviderId::OPENAI, model.as_ref(), &self.overrides)
     }
 
     /// Serialize a `ModelRequest` into a Responses API request body.

@@ -1,3 +1,4 @@
+pub mod catalog;
 pub mod http;
 pub mod openai;
 pub mod retry;
