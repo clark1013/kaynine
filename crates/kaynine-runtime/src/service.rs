@@ -5,6 +5,7 @@
 use crate::actor::{self, ActorCommand, ActorHandle};
 use crate::run;
 use kaynine_core::budget::BudgetPolicy;
+use kaynine_core::compaction::{CompactionConfig, CompactionModelSelector};
 use kaynine_core::error::KaynineError;
 use kaynine_core::event::{EventEnvelope, RealtimeEvent};
 use kaynine_core::ids::{BranchId, ModelId, RunId, SessionId};
@@ -58,6 +59,10 @@ pub struct StartRunRequest {
     /// When set, the loop composes the system prompt through this composer
     /// at every turn (SPEC §9); None falls back to `system_prompt`.
     pub prompt: Option<Arc<kaynine_core::prompt::PromptComposer>>,
+    /// Compaction thresholds (SPEC §10); None disables compaction.
+    pub compaction: Option<CompactionConfig>,
+    /// Model selector for summary generation; None → current model.
+    pub compaction_selector: Option<Arc<dyn CompactionModelSelector>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

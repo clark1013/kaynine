@@ -274,6 +274,12 @@ pub trait SessionStore: Send + Sync {
     async fn list_tool_calls(&self, run_id: &RunId) -> Result<Vec<ToolCallRecord>, KaynineError>;
     async fn get_run(&self, run_id: &RunId) -> Result<Option<RunRecord>, KaynineError>;
     async fn list_steers(&self, session_id: &SessionId) -> Result<Vec<SteerRecord>, KaynineError>;
+    /// Compaction checkpoints recorded for a branch, oldest first (SPEC
+    /// §10). Used to lazily restore the working context on the next run.
+    async fn list_summaries(
+        &self,
+        branch_id: &BranchId,
+    ) -> Result<Vec<SummaryRecord>, KaynineError>;
     /// Reads the payload of every persisted policy grant in `namespace`
     /// (SPEC §8.3 grant layer). Grants are written by the product layer, not
     /// by session events. Stores without a grants table return empty.

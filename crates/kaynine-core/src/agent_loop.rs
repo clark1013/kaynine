@@ -697,6 +697,7 @@ fn exceeded_reason(params: &LoopParams, measurement: &TokenMeasurement) -> RunFa
 /// 2. the checkpoint goes through `on_summary_checkpoint` (persist-first);
 /// 3. re-count: Within → proceed; still exceeded but strictly decreasing →
 ///    retry within `max_attempts`; otherwise fail ContextBudgetExceeded.
+///
 /// Compaction disabled preserves the pre-existing behavior (Exceeded fails).
 #[allow(clippy::too_many_arguments)]
 async fn budget_phase(
@@ -806,7 +807,7 @@ async fn budget_phase(
         return BudgetPhase::Ready { request };
     }
     // Attempts exhausted while still exceeding the window.
-    return BudgetPhase::Failed(exceeded_reason(params, &current));
+    BudgetPhase::Failed(exceeded_reason(params, &current))
 }
 
 /// Outcome of the single forced compaction after a provider
@@ -907,9 +908,7 @@ async fn forced_compaction(
             ) {
                 ForcedCompaction::Failed
             } else {
-                ForcedCompaction::Succeeded {
-                    next_request: next_request,
-                }
+                ForcedCompaction::Succeeded { next_request }
             }
         }
         Err(BudgetPhase::Cancelled) => ForcedCompaction::Cancelled,

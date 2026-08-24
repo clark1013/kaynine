@@ -12,7 +12,7 @@ use kaynine_core::message::BinaryRef;
 use kaynine_core::store::{
     AppendOutcome, AuthoritativeEvent, CommandOutcome, CommandRecord, CreateSessionRequest,
     EntryRecord, ForkOutcome, ForkRequest, LeaseOwner, RecoveryReport, SessionRecord, SessionStore,
-    SteerRecord, ToolCallRecord,
+    SteerRecord, SummaryRecord, ToolCallRecord,
 };
 use rusqlite::Connection;
 use std::path::Path;
@@ -184,6 +184,34 @@ impl SessionStore for SqliteStore {
         let session_id = session_id.clone();
         run_blocking(inner, move |conn| {
             connection::list_steers(conn, &session_id)
+        })
+        .await
+    }
+
+    async fn list_summaries(
+        &self,
+        branch_id: &kaynine_core::ids::BranchId,
+    ) -> Result<Vec<SummaryRecord>, KaynineError> {
+        let inner = self.inner.clone();
+        let branch_id = branch_id.clone();
+        run_blocking(inner, move |conn| {
+            let mut stmt = conn
+                .prepare("SELECT payload FROM summaries WHERE branch_id = ?1 ORDER BY rowid")
+                .map_err(connection::store_err)?;
+            let rows = stmt
+                .query_map([&branch_id.0], |row| row.get::<_, String>(0))
+                .map_err(connection::store_err)?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(connection::store_err)?
+                .into_iter()
+                .map(|payload| {
+                    serde_json::from_str(&payload).map_err(|e| {
+                        kaynine_core::error::KaynineError::Store(
+                            kaynine_core::error::StoreError::Internal(e.to_string()),
+                        )
+                    })
+                })
+                .collect()
         })
         .await
     }
