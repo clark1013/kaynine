@@ -56,8 +56,6 @@ pub(crate) struct ActorHandle {
 
 pub(crate) type ActorRegistry = Arc<Mutex<HashMap<SessionId, ActorHandle>>>;
 
-// Fully exercised once the start_run bridge lands (next commit).
-#[allow(dead_code)]
 pub(crate) struct ActiveRun {
     pub(crate) run_id: RunId,
     pub(crate) branch_id: kaynine_core::ids::BranchId,
@@ -69,8 +67,6 @@ pub(crate) struct ActiveRun {
 pub(crate) struct ActorState {
     pub(crate) session_id: SessionId,
     pub(crate) store: Arc<dyn SessionStore>,
-    // Read by the start_run persistence bridge (next commit).
-    #[allow(dead_code)]
     pub(crate) owner: LeaseOwner,
     /// Shared with the run task so hook appends and the actor agree on the
     /// expected revision (single writer, so no conflicts in practice).
