@@ -491,3 +491,28 @@ async fn anthropic_capabilities_via_catalog_and_override() {
         .unwrap_err();
     assert!(matches!(err, ProviderError::InvalidRequest(m) if m.contains("unknown model")));
 }
+
+#[test]
+fn anthropic_summary_projects_as_merged_user_text() {
+    let provider = AnthropicProvider::new("http://127.0.0.1:1").unwrap();
+    let mut request = sample_request();
+    request.messages = vec![
+        ModelMessage::Summary {
+            text: "之前的对话".into(),
+        },
+        ModelMessage::User {
+            blocks: vec![ContentBlock::Text {
+                text: "继续".into(),
+            }],
+        },
+    ];
+    let body = provider.serialize_request(&request).unwrap();
+    let messages = body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 1, "summary merges into adjacent user turn");
+    assert_eq!(messages[0]["role"], "user");
+    let blocks = messages[0]["content"].as_array().unwrap();
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks[0]["type"], "text");
+    assert_eq!(blocks[0]["text"], "[对话摘要]\n之前的对话");
+    assert_eq!(blocks[1]["text"], "继续");
+}

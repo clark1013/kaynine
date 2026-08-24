@@ -144,6 +144,15 @@ impl AnthropicProvider {
                         .collect::<Vec<_>>();
                     push("user", out);
                 }
+                // Compaction checkpoint (SPEC §10): carried as a user text
+                // message; the merger above folds it into an adjacent user
+                // turn when one exists.
+                ModelMessage::Summary { text } => {
+                    push(
+                        "user",
+                        vec![json!({"type": "text", "text": format!("[对话摘要]\n{text}")})],
+                    );
+                }
             }
         }
 

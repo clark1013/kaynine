@@ -122,6 +122,8 @@ fn start_request(provider: Arc<FakeProvider>, tools: Vec<Arc<dyn Tool>>) -> Star
         policy: std::sync::Arc::new(kaynine_core::policy::AllowAllPolicy),
         approval_timeout: None,
         prompt: None,
+        compaction: None,
+        compaction_selector: None,
     }
 }
 
@@ -680,7 +682,9 @@ async fn wait_run_completed(store: &Arc<SqliteStore>, run_id: &kaynine_core::ids
     loop {
         let run = store.get_run(run_id).await.unwrap().expect("run row");
         if run.state != RunState::Running {
-            assert_eq!(run.state, RunState::Completed);
+            if run.state != RunState::Completed {
+                panic!("run failed: {:?}", run.failure);
+            }
             return;
         }
         assert!(
@@ -937,6 +941,7 @@ async fn steer_mid_run_injection() {
     assert!(accepted_steer.revision > 0);
 
     wait_run_completed(&store, &accepted.run_id).await;
+    let _run = store.get_run(&accepted.run_id).await.unwrap().unwrap();
 
     // The steer became an Applied queued input and a chain User entry.
     let steers = store.list_steers(&sid).await.unwrap();
@@ -1011,4 +1016,181 @@ async fn start_run_with_composer_uses_rendered_system_prompt() {
     let requests = provider.requests();
     assert_eq!(requests.len(), 1);
     assert!(requests[0].system_prompt.contains("你是测试助手"));
+}
+
+// ---- compaction persistence + lazy restore (SPEC §10) ----
+use kaynine_core::compaction::CompactionConfig;
+use kaynine_core::provider::ModelMessage;
+use kaynine_core::store::{ForkOutcome, ForkRequest};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+fn two_step_counter(first: u64, rest: u64) -> Arc<FakeTokenCounter> {
+    let call = Arc::new(AtomicU64::new(0));
+    let estimator_call = call.clone();
+    Arc::new(FakeTokenCounter {
+        estimator: Arc::new(move |_| {
+            let n = estimator_call.fetch_add(1, AtomicOrdering::SeqCst);
+            if n == 0 {
+                first
+            } else {
+                rest
+            }
+        }),
+        source: kaynine_core::provider::TokenMeasurementSource::Heuristic,
+    })
+}
+
+fn compaction_config() -> CompactionConfig {
+    CompactionConfig {
+        trigger_ratio: 0.5,
+        keep_recent_turns: 1,
+        max_attempts: 3,
+    }
+}
+
+fn content(text: &str) -> Vec<ContentBlock> {
+    vec![ContentBlock::Text {
+        text: text.to_string(),
+    }]
+}
+
+/// Run 1 (plain text) then run 2 whose huge first token count forces a
+/// compaction checkpoint covering run 1's turn.
+async fn seed_with_checkpoint(runtime: &AgentRuntime, store: &Arc<SqliteStore>, _sid: &SessionId) {
+    let provider1 = Arc::new(FakeProvider::new(caps()));
+    provider1.push_events(text_events("答1"));
+    let accepted1 = runtime
+        .start_run(start_request(provider1, vec![]))
+        .await
+        .expect("run1 accepted");
+    wait_run_completed(store, &accepted1.run_id).await;
+
+    let provider2 = Arc::new(FakeProvider::new(caps()));
+    provider2.push_events(text_events("摘要"));
+    provider2.push_events(text_events("答2"));
+    let mut request = start_request(provider2, vec![]);
+    request.content = content("第二问");
+    request.compaction = Some(compaction_config());
+    request.token_counter = two_step_counter(500_000, 100);
+    let accepted2 = runtime.start_run(request).await.expect("run2 accepted");
+    wait_run_completed(store, &accepted2.run_id).await;
+}
+
+#[tokio::test]
+async fn compaction_persists_checkpoint() {
+    let (runtime, store, sid, _db) = setup().await;
+    let revision_before = runtime.get_snapshot(&sid).await.unwrap().current_revision;
+    seed_with_checkpoint(&runtime, &store, &sid).await;
+
+    let summaries = store.list_summaries(&main_branch_id()).await.unwrap();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].text, "摘要");
+    assert_eq!(summaries[0].branch_id, main_branch_id());
+    assert!(!summaries[0].source_hash.is_empty());
+
+    let snapshot = runtime.get_snapshot(&sid).await.unwrap();
+    let chain = &snapshot.chains[&main_branch_id()];
+    // Run 1's user + assistant entries were covered by the checkpoint.
+    assert_eq!(summaries[0].covered_until_entry, chain[1].entry_id);
+    let branch = snapshot
+        .branches
+        .iter()
+        .find(|b| b.branch_id == main_branch_id())
+        .unwrap();
+    assert!(!branch.needs_compaction, "checkpoint clears the flag");
+    assert!(snapshot.current_revision > revision_before);
+}
+
+#[tokio::test]
+async fn summary_applied_on_next_run() {
+    let (runtime, store, sid, _db) = setup().await;
+    seed_with_checkpoint(&runtime, &store, &sid).await;
+
+    let provider = Arc::new(FakeProvider::new(caps()));
+    provider.push_events(text_events("答3"));
+    let accepted = runtime
+        .start_run(start_request(provider.clone(), vec![]))
+        .await
+        .expect("run3 accepted");
+    wait_run_completed(&store, &accepted.run_id).await;
+
+    let requests = provider.requests();
+    assert!(!requests.is_empty());
+    match &requests[0].messages[0] {
+        ModelMessage::Summary { text } => assert_eq!(text, "摘要"),
+        other => panic!("restored run should open with Summary, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn fork_invalidated_summary_not_reused() {
+    let (runtime, store, sid, _db) = setup().await;
+    seed_with_checkpoint(&runtime, &store, &sid).await;
+
+    let snapshot = runtime.get_snapshot(&sid).await.unwrap();
+    let first_entry = snapshot.chains[&main_branch_id()][0].entry_id.clone();
+    let revision = snapshot.current_revision;
+    runtime
+        .release_session(&sid)
+        .await
+        .expect("release session");
+
+    let owner = store
+        .acquire_lease(&sid, "fork-test", 60)
+        .await
+        .expect("acquire lease");
+    let fork_branch = BranchId::from("session-1_branch_fork1");
+    let outcome = store
+        .fork_branch(ForkRequest {
+            command: None,
+            session_id: sid.clone(),
+            from_branch_id: main_branch_id(),
+            from_entry_id: first_entry,
+            new_branch_id: fork_branch.clone(),
+            expected_revision: revision,
+            owner: owner.clone(),
+        })
+        .await
+        .expect("fork");
+    assert!(
+        matches!(outcome, ForkOutcome::Forked { ref branch, .. } if branch.needs_compaction),
+        "fork before the covered prefix must invalidate the checkpoint"
+    );
+    store.release_lease(&sid, &owner).await.expect("release");
+
+    // Run on the fork with compaction forced: the stale main-branch summary
+    // must NOT replace the fork's own first turn.
+    let provider = Arc::new(FakeProvider::new(caps()));
+    provider.push_events(text_events("新摘要"));
+    provider.push_events(text_events("答"));
+    let mut request = start_request(provider.clone(), vec![]);
+    request.branch_id = fork_branch.clone();
+    request.content = content("fork-q");
+    request.compaction = Some(compaction_config());
+    request.token_counter = two_step_counter(500_000, 100);
+    let accepted = runtime.start_run(request).await.expect("fork run accepted");
+    wait_run_completed(&store, &accepted.run_id).await;
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    let summary_request_saw_original = requests[0].messages.iter().any(|m| match m {
+        ModelMessage::User { blocks } => blocks.iter().any(|b| match b {
+            ContentBlock::Text { text } => text == "hello",
+            _ => false,
+        }),
+        _ => false,
+    });
+    assert!(
+        summary_request_saw_original,
+        "fork run must summarize the original first turn, not reuse the stale summary"
+    );
+    match &requests[1].messages[0] {
+        ModelMessage::Summary { text } => assert_eq!(text, "新摘要"),
+        other => panic!("fork run main request should open with its own Summary, got {other:?}"),
+    }
+
+    let summaries = store.list_summaries(&fork_branch).await.unwrap();
+    assert_eq!(summaries.len(), 1, "fork branch gets its own checkpoint");
+    assert_eq!(summaries[0].text, "新摘要");
+    assert_eq!(summaries[0].branch_id, fork_branch);
 }

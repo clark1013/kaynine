@@ -16,6 +16,7 @@ use crate::service::{
 };
 use async_trait::async_trait;
 use kaynine_core::agent_loop::{run_agent_loop, LoopOutcome, LoopParams, RunHooks};
+use kaynine_core::compaction::{latest_valid_summary, CurrentModelSelector, SummaryPayload};
 use kaynine_core::error::{KaynineError, RunFailureReason};
 use kaynine_core::event::EventEnvelope;
 use kaynine_core::ids::{BranchId, EntryId, ModelId, RunId, SessionId};
@@ -24,8 +25,8 @@ use kaynine_core::policy::SteerSource;
 use kaynine_core::provider::{GenerationOptions, ReasoningLevel};
 use kaynine_core::store::{
     AppendOutcome, AuthoritativeEvent, CommandOutcome, CommandRecord, EntryRecord, LeaseOwner,
-    RunRecord, RunState, SessionRecord, SessionStore, SteerRecord, SteerState, ToolCallRecord,
-    ToolCallState,
+    RunRecord, RunState, SessionRecord, SessionStore, SteerRecord, SteerState, SummaryRecord,
+    ToolCallRecord, ToolCallState,
 };
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -775,27 +776,64 @@ fn spawn_run_task(
 ) -> tokio::task::JoinHandle<()> {
     let session_id = request.session_id.clone();
     let branch_id = request.branch_id.clone();
+    let provider_id = request.provider.id();
     tokio::spawn(async move {
-        let history: Vec<Message> = match store.load_chain(&user_entry_id).await {
-            Ok(chain) => chain.into_iter().map(|entry| entry.message).collect(),
-            Err(error) => {
-                tracing::error!(
-                    ?error,
-                    "run failed to load chain; appending failed terminal"
-                );
-                append_terminal(
-                    &store,
-                    &session_id,
-                    &owner,
-                    &revision,
-                    &run_id,
-                    RunState::Failed,
-                    Some(RunFailureReason::Internal),
-                )
-                .await;
-                return;
-            }
-        };
+        // Working context = loaded chain with the latest still-valid summary
+        // checkpoint applied over its covered prefix (SPEC §10 lazy
+        // restore). Original entries are never deleted; a fork whose chain
+        // no longer contains covered_until_entry simply skips the restore.
+        let (history, entry_tail): (Vec<Message>, Vec<EntryId>) =
+            match store.load_chain(&user_entry_id).await {
+                Ok(entries) => {
+                    let entry_ids: Vec<EntryId> =
+                        entries.iter().map(|e| e.entry_id.clone()).collect();
+                    let messages: Vec<Message> = entries.into_iter().map(|e| e.message).collect();
+                    match store.list_summaries(&branch_id).await {
+                        Ok(summaries) => match latest_valid_summary(&entry_ids, &summaries) {
+                            Some((position, record)) => {
+                                let mut working = Vec::with_capacity(
+                                    1 + entry_ids.len().saturating_sub(position + 1),
+                                );
+                                working.push(Message::Summary {
+                                    text: record.text.clone(),
+                                });
+                                working.extend(messages.iter().skip(position + 1).cloned());
+                                // The placeholder id keeps the message↔entry
+                                // mapping aligned for the next checkpoint.
+                                let mut tail = Vec::with_capacity(entry_ids.len() - position);
+                                tail.push(record.covered_until_entry.clone());
+                                tail.extend(entry_ids.iter().skip(position + 1).cloned());
+                                (working, tail)
+                            }
+                            None => (messages, entry_ids),
+                        },
+                        Err(error) => {
+                            tracing::warn!(
+                                ?error,
+                                "list_summaries failed; running without summary restore"
+                            );
+                            (messages, entry_ids)
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::error!(
+                        ?error,
+                        "run failed to load chain; appending failed terminal"
+                    );
+                    append_terminal(
+                        &store,
+                        &session_id,
+                        &owner,
+                        &revision,
+                        &run_id,
+                        RunState::Failed,
+                        Some(RunFailureReason::Internal),
+                    )
+                    .await;
+                    return;
+                }
+            };
 
         let tail: Arc<std::sync::Mutex<EntryId>> =
             Arc::new(std::sync::Mutex::new(user_entry_id.clone()));
@@ -807,8 +845,15 @@ fn spawn_run_task(
             owner: owner.clone(),
             revision: revision.clone(),
             tail: tail.clone(),
+            // Entry ids aligned 1:1 with the loop's working messages at run
+            // start (see the restore above); entries appended by the hooks
+            // below keep the alignment (tool-result batches are 1:1 per
+            // result entry — a documented v0.1 approximation).
+            entry_tail: Arc::new(std::sync::Mutex::new(entry_tail)),
             turn: AtomicU32::new(0),
             steer_queue: steer_queue.clone(),
+            provider: provider_id,
+            model: model.clone(),
         });
 
         let (events_tx, mut events_rx) =
@@ -845,6 +890,10 @@ fn spawn_run_task(
             skills: None,
             definition_id,
             history,
+            compaction: request.compaction,
+            compaction_selector: request
+                .compaction_selector
+                .unwrap_or_else(|| Arc::new(CurrentModelSelector)),
             provider_options: serde_json::Value::Null,
             budget: request.budget,
             events: events_tx,
@@ -954,7 +1003,13 @@ struct RunHooksImpl {
     revision: Arc<AsyncMutex<u64>>,
     /// Chain tail the next entry will hang off; updated after every commit.
     tail: Arc<std::sync::Mutex<EntryId>>,
+    /// Entry ids aligned with the loop's working message list; used to map
+    /// `SummaryPayload::covered_message_count` to a covered_until_entry.
+    entry_tail: Arc<std::sync::Mutex<Vec<EntryId>>>,
     turn: AtomicU32,
+    /// Provider/model recorded on persisted summary checkpoints.
+    provider: kaynine_core::ids::ProviderId,
+    model: ModelId,
     /// Shared with the actor (producer) and the loop's SteerSource; drained
     /// here so every injected steer is persisted exactly once.
     steer_queue: Arc<SteerQueue>,
@@ -965,21 +1020,40 @@ impl RunHooksImpl {
         if events.is_empty() {
             return Ok(());
         }
-        let expected = *self.revision.lock().await;
-        match self
-            .store
-            .append_events(&self.session_id, expected, &self.owner, events, Vec::new())
-            .await
-        {
-            Ok(AppendOutcome::Appended { new_revision }) => {
-                *self.revision.lock().await = new_revision;
-                Ok(())
-            }
-            other => {
-                tracing::error!(?other, session_id = %self.session_id, "run hook append failed");
-                Err(RunFailureReason::Internal)
+        // The actor may commit concurrently through the shared revision
+        // counter (e.g. SteerQueued), so retry on conflict like steer().
+        for _ in 0..8 {
+            let expected = *self.revision.lock().await;
+            match self
+                .store
+                .append_events(
+                    &self.session_id,
+                    expected,
+                    &self.owner,
+                    events.clone(),
+                    Vec::new(),
+                )
+                .await
+            {
+                Ok(AppendOutcome::Appended { new_revision }) => {
+                    *self.revision.lock().await = new_revision;
+                    return Ok(());
+                }
+                Ok(AppendOutcome::RevisionConflict { current_revision }) => {
+                    *self.revision.lock().await = current_revision;
+                    continue;
+                }
+                Ok(other) => {
+                    tracing::error!(?other, session_id = %self.session_id, "run hook append lost lease");
+                    return Err(RunFailureReason::Internal);
+                }
+                Err(error) => {
+                    tracing::error!(?error, session_id = %self.session_id, "run hook append failed");
+                    return Err(RunFailureReason::Internal);
+                }
             }
         }
+        Err(RunFailureReason::Internal)
     }
 
     fn take_tail(&self) -> EntryId {
@@ -1014,7 +1088,11 @@ impl RunHooks for RunHooksImpl {
             entry,
         }])
         .await?;
-        self.set_tail(entry_id);
+        self.set_tail(entry_id.clone());
+        self.entry_tail
+            .lock()
+            .expect("entry tail mutex poisoned")
+            .push(entry_id);
         Ok(())
     }
 
@@ -1047,6 +1125,7 @@ impl RunHooks for RunHooksImpl {
         // call-state update in the same transaction).
         let mut events = Vec::with_capacity(results.len());
         let mut tail = self.take_tail();
+        let mut new_entry_ids = Vec::with_capacity(results.len());
         for result in results {
             let entry = EntryRecord {
                 entry_id: EntryId::generate(),
@@ -1057,6 +1136,7 @@ impl RunHooks for RunHooksImpl {
                 },
             };
             tail = entry.entry_id.clone();
+            new_entry_ids.push(entry.entry_id.clone());
             events.push(AuthoritativeEvent::ToolResultRecorded {
                 entry,
                 call_id: result.call_id.clone(),
@@ -1065,6 +1145,10 @@ impl RunHooks for RunHooksImpl {
         }
         self.append(events).await?;
         self.set_tail(tail);
+        self.entry_tail
+            .lock()
+            .expect("entry tail mutex poisoned")
+            .extend(new_entry_ids);
         Ok(())
     }
 
@@ -1090,6 +1174,7 @@ impl RunHooks for RunHooksImpl {
         }
         let mut events = Vec::with_capacity(taken.len());
         let mut tail = self.take_tail();
+        let mut new_entry_ids = Vec::with_capacity(taken.len());
         for (steer_id, content) in taken {
             let entry = EntryRecord {
                 entry_id: EntryId::generate(),
@@ -1100,10 +1185,93 @@ impl RunHooks for RunHooksImpl {
                 },
             };
             tail = entry.entry_id.clone();
+            new_entry_ids.push(entry.entry_id.clone());
             events.push(AuthoritativeEvent::SteerApplied { steer_id, entry });
         }
         self.append(events).await?;
         self.set_tail(tail);
+        self.entry_tail
+            .lock()
+            .expect("entry tail mutex poisoned")
+            .extend(new_entry_ids);
+        Ok(())
+    }
+
+    /// Persists the SummaryCheckpoint (SPEC §10) with retry-on-conflict (the
+    /// actor may commit concurrently through the shared revision counter),
+    /// then realigns the message→entry mapping with the loop's post-
+    /// compaction working list.
+    async fn on_summary_checkpoint(
+        &self,
+        summary: &SummaryPayload,
+    ) -> Result<(), RunFailureReason> {
+        let (covered_until, retained_entries) = {
+            let tail = self.entry_tail.lock().expect("entry tail mutex poisoned");
+            let covered_until = summary
+                .covered_message_count
+                .checked_sub(1)
+                .and_then(|i| tail.get(i).cloned())
+                .or_else(|| tail.last().cloned())
+                .ok_or(RunFailureReason::Internal)?;
+            let retained = tail
+                .iter()
+                .skip(summary.retain_from)
+                .cloned()
+                .collect::<Vec<_>>();
+            (covered_until, retained)
+        };
+        let record = SummaryRecord {
+            summary_id: uuid::Uuid::new_v4().to_string(),
+            branch_id: self.branch_id.clone(),
+            covered_until_entry: covered_until.clone(),
+            text: summary.text.clone(),
+            source_hash: summary.source_hash.clone(),
+            provider: self.provider.clone(),
+            model: self.model.clone(),
+            prompt_version: String::new(),
+            usage: summary.usage,
+        };
+        let mut appended = false;
+        for _ in 0..8 {
+            let expected = *self.revision.lock().await;
+            match self
+                .store
+                .append_events(
+                    &self.session_id,
+                    expected,
+                    &self.owner,
+                    vec![AuthoritativeEvent::SummaryCheckpoint {
+                        summary: record.clone(),
+                    }],
+                    Vec::new(),
+                )
+                .await
+            {
+                Ok(AppendOutcome::Appended { new_revision }) => {
+                    *self.revision.lock().await = new_revision;
+                    appended = true;
+                    break;
+                }
+                Ok(AppendOutcome::RevisionConflict { current_revision }) => {
+                    *self.revision.lock().await = current_revision;
+                    continue;
+                }
+                Ok(_) => return Err(RunFailureReason::Internal),
+                Err(error) => {
+                    tracing::error!(?error, session_id = %self.session_id, "summary checkpoint append failed");
+                    return Err(RunFailureReason::Internal);
+                }
+            }
+        }
+        if !appended {
+            return Err(RunFailureReason::Internal);
+        }
+        // Realign: the loop's working list is now [Summary] + retained
+        // messages; the checkpoint's covered entry stands in for the cover.
+        let mut realigned = Vec::with_capacity(1 + retained_entries.len());
+        realigned.push(covered_until);
+        realigned.extend(retained_entries);
+        *self.entry_tail.lock().expect("entry tail mutex poisoned") = realigned;
         Ok(())
     }
 }

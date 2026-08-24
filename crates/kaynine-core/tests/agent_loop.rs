@@ -97,6 +97,8 @@ async fn drive(
         skills: None,
         definition_id: String::new(),
         history,
+        compaction: None,
+        compaction_selector: Arc::new(kaynine_core::compaction::CurrentModelSelector),
         provider_options: serde_json::Value::Null,
         budget: BudgetPolicy {
             reserved_output_tokens: 8_192,
@@ -361,6 +363,8 @@ async fn cancel_during_stream_discards_partial_text() {
         history: vec![Message::User {
             blocks: vec![ContentBlock::Text { text: "q".into() }],
         }],
+        compaction: None,
+        compaction_selector: Arc::new(kaynine_core::compaction::CurrentModelSelector),
         provider_options: serde_json::Value::Null,
         budget: BudgetPolicy::default(),
         events: events_tx,
@@ -422,6 +426,8 @@ async fn cancel_during_tool_batch_synthesizes_results_in_call_order() {
         history: vec![Message::User {
             blocks: vec![ContentBlock::Text { text: "q".into() }],
         }],
+        compaction: None,
+        compaction_selector: Arc::new(kaynine_core::compaction::CurrentModelSelector),
         provider_options: serde_json::Value::Null,
         budget: BudgetPolicy::default(),
         events: events_tx,
@@ -476,6 +482,8 @@ async fn budget_exceeded_fails_before_provider_call() {
         history: vec![Message::User {
             blocks: vec![ContentBlock::Text { text: "q".into() }],
         }],
+        compaction: None,
+        compaction_selector: Arc::new(kaynine_core::compaction::CurrentModelSelector),
         provider_options: serde_json::Value::Null,
         budget: BudgetPolicy::default(),
         events: events_tx,
@@ -530,6 +538,8 @@ async fn capability_mismatch_fails_before_any_request() {
         history: vec![Message::User {
             blocks: vec![ContentBlock::Text { text: "q".into() }],
         }],
+        compaction: None,
+        compaction_selector: Arc::new(kaynine_core::compaction::CurrentModelSelector),
         provider_options: serde_json::Value::Null,
         budget: BudgetPolicy::default(),
         events: events_tx,
@@ -606,6 +616,8 @@ async fn max_turns_exhaustion_fails_as_internal() {
         history: vec![Message::User {
             blocks: vec![ContentBlock::Text { text: "q".into() }],
         }],
+        compaction: None,
+        compaction_selector: Arc::new(kaynine_core::compaction::CurrentModelSelector),
         provider_options: serde_json::Value::Null,
         budget: BudgetPolicy::default(),
         events: events_tx,
@@ -662,6 +674,8 @@ async fn dangling_tool_call_in_history_fails_before_provider_call() {
                 truncated: false,
             },
         ],
+        compaction: None,
+        compaction_selector: Arc::new(kaynine_core::compaction::CurrentModelSelector),
         provider_options: serde_json::Value::Null,
         budget: BudgetPolicy::default(),
         events: events_tx,
@@ -770,6 +784,8 @@ async fn drive_with_hooks(
         history: vec![Message::User {
             blocks: vec![ContentBlock::Text { text: "q".into() }],
         }],
+        compaction: None,
+        compaction_selector: Arc::new(kaynine_core::compaction::CurrentModelSelector),
         provider_options: serde_json::Value::Null,
         budget: BudgetPolicy::default(),
         events: events_tx,
@@ -932,6 +948,8 @@ async fn uncooperative_tool_hits_cancel_grace_in_doubt() {
         history: vec![Message::User {
             blocks: vec![ContentBlock::Text { text: "q".into() }],
         }],
+        compaction: None,
+        compaction_selector: Arc::new(kaynine_core::compaction::CurrentModelSelector),
         provider_options: serde_json::Value::Null,
         budget: BudgetPolicy::default(),
         events: events_tx,
@@ -1008,6 +1026,8 @@ async fn drive_with(
         history: vec![Message::User {
             blocks: vec![ContentBlock::Text { text: "q".into() }],
         }],
+        compaction: None,
+        compaction_selector: Arc::new(kaynine_core::compaction::CurrentModelSelector),
         provider_options: serde_json::Value::Null,
         budget: BudgetPolicy::default(),
         events: events_tx,
@@ -1380,6 +1400,8 @@ async fn drive_with_prompt(
         history: vec![Message::User {
             blocks: vec![ContentBlock::Text { text: "q".into() }],
         }],
+        compaction: None,
+        compaction_selector: Arc::new(kaynine_core::compaction::CurrentModelSelector),
         provider_options: serde_json::Value::Null,
         budget: BudgetPolicy::default(),
         events: events_tx,
@@ -1455,4 +1477,350 @@ async fn no_composer_falls_back_to_static_system_prompt() {
     .await;
     assert!(matches!(outcome, LoopOutcome::Completed { .. }));
     assert_eq!(provider.requests()[0].system_prompt, "fallback");
+}
+
+// ---- compaction cycle (SPEC §10) ----
+use kaynine_core::compaction::{CompactionConfig, SummaryPayload};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+fn history_with_turns(turns: usize, trailing_user: bool) -> Vec<Message> {
+    let mut history = Vec::new();
+    for i in 0..turns {
+        history.push(Message::User {
+            blocks: vec![ContentBlock::Text {
+                text: format!("q{i}"),
+            }],
+        });
+        history.push(Message::Assistant {
+            blocks: vec![ContentBlock::Text {
+                text: format!("a{i}"),
+            }],
+            finish_reason: FinishReason::Stop,
+            truncated: false,
+        });
+    }
+    if trailing_user {
+        history.push(Message::User {
+            blocks: vec![ContentBlock::Text {
+                text: "当前问题".into(),
+            }],
+        });
+    }
+    history
+}
+
+/// Counter whose first call reports `first` and every later call `rest`.
+struct TwoStepCounter {
+    call: AtomicU64,
+    first: u64,
+    rest: u64,
+}
+
+impl TwoStepCounter {
+    fn new(first: u64, rest: u64) -> Arc<Self> {
+        Arc::new(Self {
+            call: AtomicU64::new(0),
+            first,
+            rest,
+        })
+    }
+
+    fn counter(self: &Arc<Self>) -> Arc<FakeTokenCounter> {
+        let inner = self.clone();
+        Arc::new(FakeTokenCounter {
+            estimator: Arc::new(move |_| {
+                let n = inner.call.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    inner.first
+                } else {
+                    inner.rest
+                }
+            }),
+            source: kaynine_core::provider::TokenMeasurementSource::Heuristic,
+        })
+    }
+}
+
+#[derive(Default)]
+struct CheckpointHooks {
+    checkpoints: std::sync::Mutex<Vec<SummaryPayload>>,
+}
+
+#[async_trait::async_trait]
+impl RunHooks for CheckpointHooks {
+    async fn on_summary_checkpoint(
+        &self,
+        summary: &SummaryPayload,
+    ) -> Result<(), RunFailureReason> {
+        self.checkpoints.lock().unwrap().push(summary.clone());
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drive_compaction(
+    scripts: Vec<ScriptedResponse>,
+    counter: Arc<dyn kaynine_core::provider::TokenCounter>,
+    history: Vec<Message>,
+    compaction: Option<CompactionConfig>,
+    budget: BudgetPolicy,
+) -> (LoopOutcome, Arc<FakeProvider>, Arc<CheckpointHooks>) {
+    let provider = Arc::new(FakeProvider::new(caps()));
+    for script in scripts {
+        match script {
+            ScriptedResponse::Events(events) => provider.push_events(events),
+            ScriptedResponse::EventsThenHang(events) => provider.push_events_then_hang(events),
+            ScriptedResponse::EventsThenError(events, error) => {
+                provider.push_events_then_error(events, error)
+            }
+            ScriptedResponse::Error(error) => provider.push_error(error),
+            ScriptedResponse::Hang => provider.push_hang(),
+        }
+    }
+    let hooks = Arc::new(CheckpointHooks::default());
+    let (events_tx, _events_rx) = mpsc::channel(1024);
+    let params = LoopParams {
+        session_id: SessionId::from("s1"),
+        branch_id: BranchId::from("b1"),
+        run_id: RunId::from("r1"),
+        provider: provider.clone(),
+        token_counter: counter,
+        credentials: Arc::new(FakeCredentialProvider::default()),
+        tools: vec![],
+        model: ModelId::from("test-model"),
+        reasoning: ReasoningLevel::Off,
+        generation: GenerationOptions::default(),
+        capabilities: caps(),
+        system_prompt: String::new(),
+        prompt: None,
+        skills: None,
+        definition_id: String::new(),
+        history,
+        compaction,
+        compaction_selector: Arc::new(kaynine_core::compaction::CurrentModelSelector),
+        provider_options: serde_json::Value::Null,
+        budget,
+        events: events_tx,
+        cancel: CancellationToken::new(),
+        max_turns: Some(10),
+        hooks: hooks.clone(),
+        cancel_grace: Duration::from_secs(30),
+        policy: Arc::new(AllowAllPolicy),
+        approval: None,
+        steer: None,
+    };
+    let outcome = run_agent_loop(params).await;
+    (outcome, provider, hooks)
+}
+
+fn small_config() -> CompactionConfig {
+    CompactionConfig {
+        trigger_ratio: 0.5,
+        keep_recent_turns: 1,
+        max_attempts: 3,
+    }
+}
+
+#[tokio::test]
+async fn preemptive_trigger_without_compactable_range_proceeds() {
+    let (outcome, provider, hooks) = drive_compaction(
+        vec![ScriptedResponse::Events(text_events("答案"))],
+        Arc::new(FakeTokenCounter::fixed(90_000)),
+        history_with_turns(1, true),
+        Some(CompactionConfig {
+            trigger_ratio: 0.3,
+            keep_recent_turns: 4,
+            max_attempts: 3,
+        }),
+        BudgetPolicy::default(),
+    )
+    .await;
+    assert!(
+        matches!(outcome, LoopOutcome::Completed { .. }),
+        "within-budget run must proceed when nothing is compactable"
+    );
+    assert_eq!(provider.requests().len(), 1);
+    assert!(hooks.checkpoints.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn compaction_reclaims_budget_and_completes() {
+    let counter = TwoStepCounter::new(500_000, 100).counter();
+    let (outcome, provider, hooks) = drive_compaction(
+        vec![
+            ScriptedResponse::Events(text_events("摘要")),
+            ScriptedResponse::Events(text_events("答案")),
+        ],
+        counter,
+        history_with_turns(3, true),
+        Some(small_config()),
+        BudgetPolicy::default(),
+    )
+    .await;
+    assert!(matches!(outcome, LoopOutcome::Completed { .. }));
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].tools.is_empty(), "summary request is tool-free");
+    match &requests[1].messages[0] {
+        ModelMessage::Summary { text } => assert_eq!(text, "摘要"),
+        other => panic!("second request should start with Summary, got {other:?}"),
+    }
+    let checkpoints = hooks.checkpoints.lock().unwrap();
+    assert_eq!(checkpoints.len(), 1);
+    assert_eq!(checkpoints[0].covered_message_count, 6);
+    assert_eq!(checkpoints[0].retain_from, 6);
+    assert!(!checkpoints[0].source_hash.is_empty());
+}
+
+#[tokio::test]
+async fn no_strict_decrease_fails() {
+    let (outcome, provider, hooks) = drive_compaction(
+        vec![ScriptedResponse::Events(text_events("摘要"))],
+        Arc::new(FakeTokenCounter::fixed(500_000)),
+        history_with_turns(3, true),
+        Some(small_config()),
+        BudgetPolicy::default(),
+    )
+    .await;
+    match &outcome {
+        LoopOutcome::Failed {
+            reason: RunFailureReason::ContextBudgetExceeded { .. },
+            ..
+        } => {}
+        other => panic!("expected budget exceeded, got {other:?}"),
+    }
+    // First attempt compacted successfully but the re-count did not decrease:
+    // fail immediately, no further attempts.
+    assert_eq!(provider.requests().len(), 1);
+    assert_eq!(hooks.checkpoints.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn exceeded_without_compaction_config_fails() {
+    let (outcome, provider, hooks) = drive_compaction(
+        vec![],
+        Arc::new(FakeTokenCounter::fixed(500_000)),
+        history_with_turns(3, true),
+        None,
+        BudgetPolicy::default(),
+    )
+    .await;
+    assert!(matches!(
+        &outcome,
+        LoopOutcome::Failed {
+            reason: RunFailureReason::ContextBudgetExceeded { .. },
+            ..
+        }
+    ));
+    assert!(provider.requests().is_empty());
+    assert!(hooks.checkpoints.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn context_overflow_retries_once() {
+    let (outcome, provider, hooks) = drive_compaction(
+        vec![
+            ScriptedResponse::Error(ProviderError::ContextOverflow),
+            ScriptedResponse::Events(text_events("摘要")),
+            ScriptedResponse::Events(text_events("答案")),
+        ],
+        Arc::new(FakeTokenCounter::fixed(500)),
+        history_with_turns(1, true), // [U, A, U]
+        Some(small_config()),
+        BudgetPolicy::default(),
+    )
+    .await;
+    assert!(matches!(outcome, LoopOutcome::Completed { .. }));
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 3, "overflow + summary + main");
+    assert!(matches!(
+        &requests[2].messages[0],
+        ModelMessage::Summary { text } if text == "摘要"
+    ));
+    assert_eq!(hooks.checkpoints.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn second_overflow_fails() {
+    let (outcome, provider, _hooks) = drive_compaction(
+        vec![
+            ScriptedResponse::Error(ProviderError::ContextOverflow),
+            ScriptedResponse::Error(ProviderError::ContextOverflow),
+        ],
+        Arc::new(FakeTokenCounter::fixed(500)),
+        history_with_turns(1, true),
+        Some(small_config()),
+        BudgetPolicy::default(),
+    )
+    .await;
+    assert!(matches!(
+        &outcome,
+        LoopOutcome::Failed {
+            reason: RunFailureReason::Provider(ProviderError::ContextOverflow),
+            ..
+        }
+    ));
+    assert_eq!(provider.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn summary_truncation_counts_as_attempt() {
+    let length_events = vec![
+        ProviderEvent::ResponseStarted,
+        ProviderEvent::TextDelta {
+            block: 0,
+            text: "截断".into(),
+        },
+        ProviderEvent::ResponseCompleted {
+            finish_reason: FinishReason::Length,
+        },
+    ];
+    let (outcome, provider, hooks) = drive_compaction(
+        vec![
+            ScriptedResponse::Events(length_events.clone()),
+            ScriptedResponse::Events(length_events.clone()),
+            ScriptedResponse::Events(length_events),
+        ],
+        Arc::new(FakeTokenCounter::fixed(500_000)),
+        history_with_turns(3, true),
+        Some(small_config()),
+        BudgetPolicy::default(),
+    )
+    .await;
+    assert!(matches!(
+        &outcome,
+        LoopOutcome::Failed {
+            reason: RunFailureReason::ContextBudgetExceeded { .. },
+            ..
+        }
+    ));
+    assert_eq!(provider.requests().len(), 3, "one stream per attempt");
+    assert!(hooks.checkpoints.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn trigger_ratio_preemptive_compaction() {
+    // Within budget (170k <= 200k window, no reservations) but above the
+    // 0.8 trigger ratio: compact before streaming.
+    let (outcome, provider, hooks) = drive_compaction(
+        vec![
+            ScriptedResponse::Events(text_events("摘要")),
+            ScriptedResponse::Events(text_events("答案")),
+        ],
+        Arc::new(FakeTokenCounter::fixed(170_000)),
+        history_with_turns(3, true),
+        Some(CompactionConfig {
+            trigger_ratio: 0.8,
+            keep_recent_turns: 1,
+            max_attempts: 3,
+        }),
+        BudgetPolicy {
+            reserved_output_tokens: 0,
+            extra_safety_margin_tokens: 0,
+        },
+    )
+    .await;
+    assert!(matches!(outcome, LoopOutcome::Completed { .. }));
+    assert_eq!(provider.requests().len(), 2);
+    assert_eq!(hooks.checkpoints.lock().unwrap().len(), 1);
 }
