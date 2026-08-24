@@ -135,23 +135,52 @@ impl InteractiveApprovalHandler {
         }
     }
 
+    /// Append events to the session store, retrying up to 8 attempts on
+    /// `RevisionConflict`. Mirrors the steer-append retry loop in `run.rs`.
+    ///
+    /// On conflict the shared revision is refreshed from the store response
+    /// before the next attempt. `NotLeaseHolder` and `LeaseExpired` are
+    /// returned immediately as hard failures; all other errors also fail
+    /// immediately.
     async fn append(&self, events: Vec<AuthoritativeEvent>) -> Result<u64, KaynineError> {
-        let expected = *self.revision.lock().await;
-        match self
-            .store
-            .append_events(&self.session_id, expected, &self.owner, events, Vec::new())
-            .await
-        {
-            Ok(AppendOutcome::Appended { new_revision }) => {
-                *self.revision.lock().await = new_revision;
-                Ok(new_revision)
+        for _ in 0..8 {
+            let expected = *self.revision.lock().await;
+            match self
+                .store
+                .append_events(
+                    &self.session_id,
+                    expected,
+                    &self.owner,
+                    events.clone(),
+                    Vec::new(),
+                )
+                .await
+            {
+                Ok(AppendOutcome::Appended { new_revision }) => {
+                    *self.revision.lock().await = new_revision;
+                    return Ok(new_revision);
+                }
+                Ok(AppendOutcome::RevisionConflict { current_revision }) => {
+                    *self.revision.lock().await = current_revision;
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    continue;
+                }
+                Ok(AppendOutcome::NotLeaseHolder | AppendOutcome::LeaseExpired) => {
+                    return Err(KaynineError::Store(
+                        kaynine_core::error::StoreError::Internal(
+                            "lease lost during approval append".into(),
+                        ),
+                    ));
+                }
+                Err(error) => return Err(error),
             }
-            // Single writer: any other outcome means something is deeply
-            // wrong; the handler fails closed.
-            other => Err(KaynineError::Store(
-                kaynine_core::error::StoreError::Internal(format!("{other:?}")),
-            )),
         }
+        // Retries exhausted — fail closed.
+        Err(KaynineError::Store(
+            kaynine_core::error::StoreError::Internal(
+                "approval append failed after 8 revision-conflict retries".into(),
+            ),
+        ))
     }
 
     async fn broadcast(&self, payload: RealtimeEvent) {
