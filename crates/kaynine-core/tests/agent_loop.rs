@@ -1,0 +1,496 @@
+use kaynine_core::agent_loop::{run_agent_loop, LoopOutcome, LoopParams};
+use kaynine_core::budget::BudgetPolicy;
+use kaynine_core::error::{ProviderError, RunFailureReason};
+use kaynine_core::event::{EventEnvelope, RealtimeEvent};
+use kaynine_core::ids::{BranchId, ModelId, RunId, SessionId, ToolCallId};
+use kaynine_core::message::{ContentBlock, FinishReason, Message};
+use kaynine_core::provider::{
+    GenerationOptions, ModelCapabilities, ModelMessage, ProviderEvent, ReasoningLevel,
+};
+use kaynine_core::testing::{
+    FakeCredentialProvider, FakeProvider, FakeTokenCounter, ScriptedResponse, ScriptedTool,
+};
+use kaynine_core::tool::Tool;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+fn caps() -> ModelCapabilities {
+    ModelCapabilities {
+        context_tokens: 200_000,
+        max_output_tokens: 8_192,
+        supports_tools: true,
+        supports_images: true,
+        supports_reasoning: true,
+    }
+}
+
+fn text_events(text: &str) -> Vec<ProviderEvent> {
+    vec![
+        ProviderEvent::ResponseStarted,
+        ProviderEvent::TextDelta { block: 0, text: text.into() },
+        ProviderEvent::ResponseCompleted { finish_reason: FinishReason::Stop },
+    ]
+}
+
+fn tool_call_events(calls: &[(&str, &str, &str)]) -> Vec<ProviderEvent> {
+    let mut events = vec![ProviderEvent::ResponseStarted];
+    for (i, (id, name, args)) in calls.iter().enumerate() {
+        events.push(ProviderEvent::ToolCallStarted {
+            block: i as u32,
+            id: (*id).into(),
+            name: (*name).into(),
+        });
+        events.push(ProviderEvent::ToolCallArgumentsDelta {
+            block: i as u32,
+            json: (*args).into(),
+        });
+    }
+    events.push(ProviderEvent::ResponseCompleted { finish_reason: FinishReason::Stop });
+    events
+}
+
+async fn drive(
+    provider_scripts: Vec<ScriptedResponse>,
+    tools: Vec<Arc<dyn Tool>>,
+    history: Vec<Message>,
+) -> (LoopOutcome, Arc<FakeProvider>, Vec<EventEnvelope<RealtimeEvent>>) {
+    let provider = Arc::new(FakeProvider::new(caps()));
+    for script in provider_scripts {
+        match script {
+            ScriptedResponse::Events(events) => provider.push_events(events),
+            ScriptedResponse::EventsThenHang(events) => provider.push_events_then_hang(events),
+            ScriptedResponse::EventsThenError(events, error) => {
+                provider.push_events_then_error(events, error)
+            }
+            ScriptedResponse::Error(error) => provider.push_error(error),
+            ScriptedResponse::Hang => provider.push_hang(),
+        }
+    }
+    let (events_tx, mut events_rx) = mpsc::channel(1024);
+    let params = LoopParams {
+        session_id: SessionId::from("s1"),
+        branch_id: BranchId::from("b1"),
+        run_id: RunId::from("r1"),
+        provider: provider.clone(),
+        token_counter: Arc::new(FakeTokenCounter::fixed(1_000)),
+        credentials: Arc::new(FakeCredentialProvider::default()),
+        tools,
+        model: ModelId::from("test-model"),
+        reasoning: ReasoningLevel::Off,
+        generation: GenerationOptions::default(),
+        capabilities: caps(),
+        system_prompt: "system".into(),
+        history,
+        provider_options: serde_json::Value::Null,
+        budget: BudgetPolicy {
+            reserved_output_tokens: 8_192,
+            extra_safety_margin_tokens: 1_024,
+        },
+        events: events_tx,
+        cancel: CancellationToken::new(),
+        max_turns: Some(10),
+    };
+    let outcome = run_agent_loop(params).await;
+    let mut collected = Vec::new();
+    while let Ok(env) = events_rx.try_recv() {
+        collected.push(env);
+    }
+    (outcome, provider, collected)
+}
+
+#[tokio::test]
+async fn single_turn_completes_without_tools() {
+    let (outcome, provider, events) = drive(
+        vec![ScriptedResponse::Events(text_events("答案"))],
+        vec![],
+        vec![Message::User {
+            blocks: vec![ContentBlock::Text { text: "问".into() }],
+        }],
+    )
+    .await;
+    match &outcome {
+        LoopOutcome::Completed { messages } => {
+            assert_eq!(messages.len(), 1);
+            assert!(matches!(&messages[0],
+                Message::Assistant { blocks, finish_reason: FinishReason::Stop, truncated: false }
+                if matches!(&blocks[0], ContentBlock::Text { text } if text == "答案")));
+        }
+        other => panic!("expected completed, got {other:?}"),
+    }
+    assert_eq!(provider.requests().len(), 1);
+    assert_eq!(provider.requests()[0].system_prompt, "system");
+    let kinds: Vec<&str> = events
+        .iter()
+        .map(|e| match &e.payload {
+            RealtimeEvent::RunStarted => "run_started",
+            RealtimeEvent::TurnStarted { .. } => "turn_started",
+            RealtimeEvent::TextDelta { .. } => "text_delta",
+            RealtimeEvent::TurnCompleted { .. } => "turn_completed",
+            RealtimeEvent::RunCompleted => "run_completed",
+            _ => "other",
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        vec!["run_started", "turn_started", "text_delta", "turn_completed", "run_completed"]
+    );
+    for (i, env) in events.iter().enumerate() {
+        assert_eq!(env.run_seq, Some(i as u64 + 1));
+        assert_eq!(env.run_id.as_ref().unwrap().as_ref(), "r1");
+    }
+}
+
+#[tokio::test]
+async fn multi_turn_tool_flow_appends_results_in_call_order() {
+    let (outcome, provider, _events) = drive(
+        vec![
+            ScriptedResponse::Events(tool_call_events(&[
+                ("c1", "echo", "{\"x\":1}"),
+                ("c2", "echo", "{\"y\":2}"),
+            ])),
+            ScriptedResponse::Events(text_events("完成")),
+        ],
+        vec![Arc::new(ScriptedTool::echo("echo"))],
+        vec![Message::User {
+            blocks: vec![ContentBlock::Text { text: "跑工具".into() }],
+        }],
+    )
+    .await;
+    match &outcome {
+        LoopOutcome::Completed { messages } => {
+            assert_eq!(messages.len(), 3);
+            let results = match &messages[1] {
+                Message::ToolResult { results } => results.clone(),
+                other => panic!("expected tool result, got {other:?}"),
+            };
+            assert_eq!(results[0].call_id, ToolCallId::from("c1"));
+            assert_eq!(results[1].call_id, ToolCallId::from("c2"));
+            assert_eq!(results[0].text, "{\"x\":1}");
+            assert!(!results[0].is_error);
+        }
+        other => panic!("expected completed, got {other:?}"),
+    }
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    match &requests[1].messages[..] {
+        [.., ModelMessage::ToolResults { results }] => {
+            assert_eq!(results.len(), 2);
+            assert_eq!(results[0].call_id, ToolCallId::from("c1"));
+        }
+        other => panic!("second request should end with tool results, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn truncated_text_persists_as_truncated_assistant() {
+    let (outcome, _provider, _events) = drive(
+        vec![ScriptedResponse::Events(vec![
+            ProviderEvent::ResponseStarted,
+            ProviderEvent::TextDelta { block: 0, text: "半截".into() },
+            ProviderEvent::ResponseCompleted { finish_reason: FinishReason::Length },
+        ])],
+        vec![],
+        vec![Message::User {
+            blocks: vec![ContentBlock::Text { text: "q".into() }],
+        }],
+    )
+    .await;
+    match &outcome {
+        LoopOutcome::Completed { messages } => {
+            assert!(matches!(&messages[0],
+                Message::Assistant { finish_reason: FinishReason::Length, truncated: true, .. }));
+        }
+        other => panic!("expected completed, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn invalid_tool_arguments_fail_run_without_execution() {
+    let (outcome, provider, _events) = drive(
+        vec![ScriptedResponse::Events(vec![
+            ProviderEvent::ResponseStarted,
+            ProviderEvent::ToolCallStarted { block: 0, id: "c1".into(), name: "echo".into() },
+            ProviderEvent::ToolCallArgumentsDelta { block: 0, json: "{\"broken".into() },
+            ProviderEvent::ResponseCompleted { finish_reason: FinishReason::Stop },
+        ])],
+        vec![Arc::new(ScriptedTool::echo("echo"))],
+        vec![Message::User {
+            blocks: vec![ContentBlock::Text { text: "q".into() }],
+        }],
+    )
+    .await;
+    match &outcome {
+        LoopOutcome::Failed { reason, .. } => {
+            assert!(matches!(reason, RunFailureReason::Provider(ProviderError::Protocol(_))))
+        }
+        other => panic!("expected failed, got {other:?}"),
+    }
+    assert_eq!(provider.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn provider_error_before_semantic_output_fails_without_retry() {
+    let (outcome, provider, _events) = drive(
+        vec![ScriptedResponse::Error(ProviderError::Network("down".into()))],
+        vec![],
+        vec![Message::User {
+            blocks: vec![ContentBlock::Text { text: "q".into() }],
+        }],
+    )
+    .await;
+    assert!(matches!(
+        &outcome,
+        LoopOutcome::Failed { reason: RunFailureReason::Provider(ProviderError::Network(_)), .. }
+    ));
+    assert_eq!(provider.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn provider_error_after_semantic_output_fails_without_retry() {
+    let (outcome, provider, _events) = drive(
+        vec![ScriptedResponse::EventsThenError(
+            vec![
+                ProviderEvent::ResponseStarted,
+                ProviderEvent::TextDelta { block: 0, text: "部分".into() },
+            ],
+            ProviderError::Network("mid-stream drop".into()),
+        )],
+        vec![],
+        vec![Message::User {
+            blocks: vec![ContentBlock::Text { text: "q".into() }],
+        }],
+    )
+    .await;
+    assert!(matches!(&outcome, LoopOutcome::Failed { .. }));
+    assert_eq!(provider.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn cancel_during_stream_discards_partial_text() {
+    let provider = Arc::new(FakeProvider::new(caps()));
+    provider.push_events_then_hang(vec![
+        ProviderEvent::ResponseStarted,
+        ProviderEvent::TextDelta { block: 0, text: "流式中".into() },
+    ]);
+    let (events_tx, mut events_rx) = mpsc::channel(1024);
+    let cancel = CancellationToken::new();
+    let cancel_for_task = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancel_for_task.cancel();
+    });
+    let params = LoopParams {
+        session_id: SessionId::from("s1"),
+        branch_id: BranchId::from("b1"),
+        run_id: RunId::from("r1"),
+        provider: provider.clone(),
+        token_counter: Arc::new(FakeTokenCounter::fixed(1_000)),
+        credentials: Arc::new(FakeCredentialProvider::default()),
+        tools: vec![],
+        model: ModelId::from("test-model"),
+        reasoning: ReasoningLevel::Off,
+        generation: GenerationOptions::default(),
+        capabilities: caps(),
+        system_prompt: String::new(),
+        history: vec![Message::User {
+            blocks: vec![ContentBlock::Text { text: "q".into() }],
+        }],
+        provider_options: serde_json::Value::Null,
+        budget: BudgetPolicy::default(),
+        events: events_tx,
+        cancel: cancel.clone(),
+        max_turns: Some(10),
+    };
+    let outcome = run_agent_loop(params).await;
+    assert!(matches!(outcome, LoopOutcome::Cancelled { ref messages } if messages.is_empty()));
+    let mut saw_text_delta = false;
+    while let Ok(env) = events_rx.try_recv() {
+        if matches!(env.payload, RealtimeEvent::TextDelta { .. }) {
+            saw_text_delta = true;
+        }
+    }
+    assert!(saw_text_delta);
+}
+
+#[tokio::test]
+async fn cancel_during_tool_batch_synthesizes_results_in_call_order() {
+    let provider = Arc::new(FakeProvider::new(caps()));
+    provider.push_events(tool_call_events(&[
+        ("c1", "slow", "{}"),
+        ("c2", "echo", "{}"),
+    ]));
+    let (events_tx, _events_rx) = mpsc::channel(1024);
+    let cancel = CancellationToken::new();
+    let cancel_for_task = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancel_for_task.cancel();
+    });
+    let params = LoopParams {
+        session_id: SessionId::from("s1"),
+        branch_id: BranchId::from("b1"),
+        run_id: RunId::from("r1"),
+        provider: provider.clone(),
+        token_counter: Arc::new(FakeTokenCounter::fixed(1_000)),
+        credentials: Arc::new(FakeCredentialProvider::default()),
+        tools: vec![
+            Arc::new(ScriptedTool::cancel_aware_sleep("slow", Duration::from_secs(30))),
+            Arc::new(ScriptedTool::echo("echo")),
+        ],
+        model: ModelId::from("test-model"),
+        reasoning: ReasoningLevel::Off,
+        generation: GenerationOptions::default(),
+        capabilities: caps(),
+        system_prompt: String::new(),
+        history: vec![Message::User {
+            blocks: vec![ContentBlock::Text { text: "q".into() }],
+        }],
+        provider_options: serde_json::Value::Null,
+        budget: BudgetPolicy::default(),
+        events: events_tx,
+        cancel: cancel.clone(),
+        max_turns: Some(10),
+    };
+    let outcome = run_agent_loop(params).await;
+    match &outcome {
+        LoopOutcome::Cancelled { messages } => {
+            let results = match messages.last() {
+                Some(Message::ToolResult { results }) => results,
+                other => panic!("expected tool result message, got {other:?}"),
+            };
+            assert_eq!(results.len(), 2);
+            assert_eq!(results[0].call_id, ToolCallId::from("c1"));
+            assert_eq!(results[1].call_id, ToolCallId::from("c2"));
+            assert!(results[0].is_error);
+            assert!(results[0].text.contains("cancelled"));
+            assert!(results[1].is_error);
+            assert!(results[1].text.contains("取消"));
+        }
+        other => panic!("expected cancelled, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn budget_exceeded_fails_before_provider_call() {
+    let provider = Arc::new(FakeProvider::new(caps()));
+    provider.push_events(text_events("不应被调用"));
+    let (events_tx, _events_rx) = mpsc::channel(1024);
+    let params = LoopParams {
+        session_id: SessionId::from("s1"),
+        branch_id: BranchId::from("b1"),
+        run_id: RunId::from("r1"),
+        provider: provider.clone(),
+        token_counter: Arc::new(FakeTokenCounter::fixed(500_000)),
+        credentials: Arc::new(FakeCredentialProvider::default()),
+        tools: vec![],
+        model: ModelId::from("test-model"),
+        reasoning: ReasoningLevel::Off,
+        generation: GenerationOptions::default(),
+        capabilities: caps(),
+        system_prompt: String::new(),
+        history: vec![Message::User {
+            blocks: vec![ContentBlock::Text { text: "q".into() }],
+        }],
+        provider_options: serde_json::Value::Null,
+        budget: BudgetPolicy::default(),
+        events: events_tx,
+        cancel: CancellationToken::new(),
+        max_turns: Some(10),
+    };
+    let outcome = run_agent_loop(params).await;
+    match &outcome {
+        LoopOutcome::Failed { reason, .. } => {
+            assert!(matches!(reason, RunFailureReason::ContextBudgetExceeded { .. }))
+        }
+        other => panic!("expected failed, got {other:?}"),
+    }
+    assert!(provider.requests().is_empty());
+}
+
+#[tokio::test]
+async fn capability_mismatch_fails_before_any_request() {
+    let provider = Arc::new(FakeProvider::new(ModelCapabilities {
+        context_tokens: 200_000,
+        max_output_tokens: 8_192,
+        supports_tools: false,
+        supports_images: true,
+        supports_reasoning: true,
+    }));
+    provider.push_events(text_events("不应被调用"));
+    let (events_tx, _events_rx) = mpsc::channel(1024);
+    let params = LoopParams {
+        session_id: SessionId::from("s1"),
+        branch_id: BranchId::from("b1"),
+        run_id: RunId::from("r1"),
+        provider: provider.clone(),
+        token_counter: Arc::new(FakeTokenCounter::fixed(1_000)),
+        credentials: Arc::new(FakeCredentialProvider::default()),
+        tools: vec![Arc::new(ScriptedTool::echo("echo"))],
+        model: ModelId::from("test-model"),
+        reasoning: ReasoningLevel::Off,
+        generation: GenerationOptions::default(),
+        capabilities: provider.capabilities,
+        system_prompt: String::new(),
+        history: vec![Message::User {
+            blocks: vec![ContentBlock::Text { text: "q".into() }],
+        }],
+        provider_options: serde_json::Value::Null,
+        budget: BudgetPolicy::default(),
+        events: events_tx,
+        cancel: CancellationToken::new(),
+        max_turns: Some(10),
+    };
+    let outcome = run_agent_loop(params).await;
+    match &outcome {
+        LoopOutcome::Failed { reason, .. } => {
+            assert!(matches!(reason, RunFailureReason::ModelCapabilityMismatch { requirement, .. } if requirement == "tools"))
+        }
+        other => panic!("expected failed, got {other:?}"),
+    }
+    assert!(provider.requests().is_empty());
+}
+
+#[tokio::test]
+async fn dangling_tool_call_in_history_fails_before_provider_call() {
+    let provider = Arc::new(FakeProvider::new(caps()));
+    provider.push_events(text_events("不应被调用"));
+    let (events_tx, _events_rx) = mpsc::channel(1024);
+    let params = LoopParams {
+        session_id: SessionId::from("s1"),
+        branch_id: BranchId::from("b1"),
+        run_id: RunId::from("r1"),
+        provider: provider.clone(),
+        token_counter: Arc::new(FakeTokenCounter::fixed(1_000)),
+        credentials: Arc::new(FakeCredentialProvider::default()),
+        tools: vec![],
+        model: ModelId::from("test-model"),
+        reasoning: ReasoningLevel::Off,
+        generation: GenerationOptions::default(),
+        capabilities: caps(),
+        system_prompt: String::new(),
+        history: vec![
+            Message::User {
+                blocks: vec![ContentBlock::Text { text: "q".into() }],
+            },
+            Message::Assistant {
+                blocks: vec![ContentBlock::ToolCall {
+                    id: ToolCallId::from("c1"),
+                    name: "t".into(),
+                    arguments: serde_json::json!({}),
+                }],
+                finish_reason: FinishReason::Stop,
+                truncated: false,
+            },
+        ],
+        provider_options: serde_json::Value::Null,
+        budget: BudgetPolicy::default(),
+        events: events_tx,
+        cancel: CancellationToken::new(),
+        max_turns: Some(10),
+    };
+    let outcome = run_agent_loop(params).await;
+    assert!(matches!(&outcome, LoopOutcome::Failed { reason: RunFailureReason::Internal, .. }));
+    assert!(provider.requests().is_empty());
+}

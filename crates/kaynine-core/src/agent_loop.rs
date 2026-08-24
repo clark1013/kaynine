@@ -1,1 +1,399 @@
-pub struct Placeholder;
+use crate::assembler::{Assembled, AssemblyError, ResponseAssembler};
+use crate::budget::{evaluate, BudgetPolicy, BudgetVerdict};
+use crate::chain::project_and_validate;
+use crate::error::{ProviderError, RunFailureReason};
+use crate::event::{EventEnvelope, RealtimeEvent};
+use crate::ids::{BranchId, ModelId, RunId, SessionId, ToolCallId, TurnId};
+use crate::message::{FinishReason, Message, ToolResultPayload};
+use crate::provider::{
+    validate_request_capabilities, CredentialProvider, GenerationOptions, ModelCapabilities,
+    ModelMessage, ModelProvider, ModelRequest, ProviderEvent, ProviderStream, ReasoningLevel,
+    TokenCounter,
+};
+use crate::tool::{Tool, ToolContext, ToolExecutionContext, ToolProgress, ToolSpec};
+use futures::StreamExt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+pub struct LoopParams {
+    pub session_id: SessionId,
+    pub branch_id: BranchId,
+    pub run_id: RunId,
+    pub provider: Arc<dyn ModelProvider>,
+    pub token_counter: Arc<dyn TokenCounter>,
+    pub credentials: Arc<dyn CredentialProvider>,
+    pub tools: Vec<Arc<dyn Tool>>,
+    pub model: ModelId,
+    pub reasoning: ReasoningLevel,
+    pub generation: GenerationOptions,
+    pub capabilities: ModelCapabilities,
+    pub system_prompt: String,
+    pub history: Vec<Message>,
+    pub provider_options: serde_json::Value,
+    pub budget: BudgetPolicy,
+    pub events: mpsc::Sender<EventEnvelope<RealtimeEvent>>,
+    pub cancel: CancellationToken,
+    pub max_turns: Option<u32>,
+}
+
+#[derive(Debug)]
+pub enum LoopOutcome {
+    Completed { messages: Vec<Message> },
+    Failed { reason: RunFailureReason, messages: Vec<Message> },
+    Cancelled { messages: Vec<Message> },
+}
+
+const CANCELLED_BEFORE_START_TEXT: &str = "工具在执行前被取消";
+
+pub async fn run_agent_loop(params: LoopParams) -> LoopOutcome {
+    let seq = Arc::new(AtomicU64::new(0));
+    let mut produced: Vec<Message> = Vec::new();
+
+    let chain = match project_and_validate(&params.history) {
+        Ok(chain) => chain,
+        Err(error) => {
+            tracing::warn!(?error, "chain validation failed");
+            return finish(
+                &params,
+                &seq,
+                LoopOutcome::Failed { reason: RunFailureReason::Internal, messages: produced },
+            )
+            .await;
+        }
+    };
+
+    let specs: Vec<ToolSpec> = params.tools.iter().map(|t| t.spec()).collect();
+    emit(&params, &seq, RealtimeEvent::RunStarted).await;
+
+    let outcome = drive_turns(&params, &seq, &specs, chain, &mut produced).await;
+
+    finish(&params, &seq, outcome).await
+}
+
+async fn drive_turns(
+    params: &LoopParams,
+    seq: &Arc<AtomicU64>,
+    specs: &[ToolSpec],
+    mut chain: Vec<ModelMessage>,
+    produced: &mut Vec<Message>,
+) -> LoopOutcome {
+    let mut turn: u32 = 0;
+    loop {
+        turn += 1;
+        if let Some(max) = params.max_turns {
+            if turn > max {
+                return LoopOutcome::Failed {
+                    reason: RunFailureReason::Internal,
+                    messages: std::mem::take(produced),
+                };
+            }
+        }
+
+        let request = ModelRequest {
+            model: params.model.clone(),
+            system_prompt: params.system_prompt.clone(),
+            messages: chain.clone(),
+            tools: specs.to_vec(),
+            reasoning: params.reasoning,
+            generation: params.generation.clone(),
+            provider_options: params.provider_options.clone(),
+        };
+
+        if let Err(reason) =
+            validate_request_capabilities(&params.provider.id(), &request, &params.capabilities)
+        {
+            return LoopOutcome::Failed { reason, messages: std::mem::take(produced) };
+        }
+
+        let measurement = match params
+            .token_counter
+            .count_input(&request, params.credentials.as_ref(), params.cancel.clone())
+            .await
+        {
+            Ok(m) => m,
+            Err(ProviderError::Cancelled) => {
+                return LoopOutcome::Cancelled { messages: std::mem::take(produced) }
+            }
+            Err(error) => {
+                return LoopOutcome::Failed {
+                    reason: RunFailureReason::Provider(error),
+                    messages: std::mem::take(produced),
+                }
+            }
+        };
+
+        if let BudgetVerdict::Exceeded { measured_tokens, available_tokens, source } =
+            evaluate(&params.capabilities, &measurement, &params.budget)
+        {
+            return LoopOutcome::Failed {
+                reason: RunFailureReason::ContextBudgetExceeded {
+                    measured_tokens,
+                    available_tokens,
+                    source,
+                },
+                messages: std::mem::take(produced),
+            };
+        }
+
+        emit(params, seq, RealtimeEvent::TurnStarted { turn }).await;
+
+        let stream = match params
+            .provider
+            .stream(request, params.credentials.as_ref(), params.cancel.clone())
+            .await
+        {
+            Ok(s) => s,
+            Err(ProviderError::Cancelled) => {
+                return LoopOutcome::Cancelled { messages: std::mem::take(produced) }
+            }
+            Err(error) => {
+                return LoopOutcome::Failed {
+                    reason: RunFailureReason::Provider(error),
+                    messages: std::mem::take(produced),
+                }
+            }
+        };
+
+        let assembled = match consume_stream(params, seq, stream).await {
+            StreamOutcome::Assembled(a) => a,
+            StreamOutcome::Cancelled => {
+                return LoopOutcome::Cancelled { messages: std::mem::take(produced) }
+            }
+            StreamOutcome::Failed(error) => {
+                return LoopOutcome::Failed {
+                    reason: RunFailureReason::Provider(error),
+                    messages: std::mem::take(produced),
+                }
+            }
+        };
+
+        let assistant = match assembled {
+            Assembled::Complete { blocks, finish_reason, .. } => {
+                Message::Assistant { blocks, finish_reason, truncated: false }
+            }
+            Assembled::Truncated { blocks, .. } => {
+                Message::Assistant { blocks, finish_reason: FinishReason::Length, truncated: true }
+            }
+            Assembled::Invalid { error } => {
+                return LoopOutcome::Failed {
+                    reason: RunFailureReason::Provider(ProviderError::Protocol(format!("{error:?}"))),
+                    messages: std::mem::take(produced),
+                }
+            }
+        };
+
+        let finish_reason = match &assistant {
+            Message::Assistant { finish_reason, .. } => *finish_reason,
+            _ => unreachable!(),
+        };
+        let calls = assistant.tool_calls();
+        let assistant_blocks = match &assistant {
+            Message::Assistant { blocks, .. } => blocks.clone(),
+            _ => unreachable!(),
+        };
+
+        produced.push(assistant);
+        emit(params, seq, RealtimeEvent::TurnCompleted { finish_reason }).await;
+
+        if calls.is_empty() {
+            return LoopOutcome::Completed { messages: std::mem::take(produced) };
+        }
+
+        let turn_id = TurnId::generate();
+        let mut results: Vec<ToolResultPayload> = Vec::with_capacity(calls.len());
+        for (call_id, name, arguments) in calls {
+            if params.cancel.is_cancelled() {
+                results.push(ToolResultPayload {
+                    call_id,
+                    is_error: true,
+                    text: CANCELLED_BEFORE_START_TEXT.into(),
+                });
+                continue;
+            }
+            let result = execute_tool(params, seq, &turn_id, call_id, &name, arguments).await;
+            results.push(result);
+        }
+
+        produced.push(Message::ToolResult { results: results.clone() });
+        chain.push(ModelMessage::Assistant { blocks: assistant_blocks });
+        chain.push(ModelMessage::ToolResults { results });
+
+        if params.cancel.is_cancelled() {
+            return LoopOutcome::Cancelled { messages: std::mem::take(produced) };
+        }
+    }
+}
+
+enum StreamOutcome {
+    Assembled(Assembled),
+    Cancelled,
+    Failed(ProviderError),
+}
+
+async fn consume_stream(
+    params: &LoopParams,
+    seq: &Arc<AtomicU64>,
+    mut stream: ProviderStream,
+) -> StreamOutcome {
+    let mut assembler = ResponseAssembler::new();
+    loop {
+        let item = tokio::select! {
+            _ = params.cancel.cancelled() => return StreamOutcome::Cancelled,
+            item = stream.next() => item,
+        };
+        match item {
+            None => {
+                return match assembler.finalize() {
+                    Assembled::Invalid { error: AssemblyError::EndedWithoutCompletion } => {
+                        StreamOutcome::Failed(ProviderError::Protocol(
+                            "stream ended without ResponseCompleted".into(),
+                        ))
+                    }
+                    assembled => StreamOutcome::Assembled(assembled),
+                };
+            }
+            Some(Ok(event)) => {
+                if let Some(realtime) = to_realtime(&event) {
+                    emit(params, seq, realtime).await;
+                }
+                if let Err(error) = assembler.push(event) {
+                    return StreamOutcome::Failed(ProviderError::Protocol(format!("{error:?}")));
+                }
+            }
+            Some(Err(error)) => match error {
+                ProviderError::Cancelled => return StreamOutcome::Cancelled,
+                other => return StreamOutcome::Failed(other),
+            },
+        }
+    }
+}
+
+fn to_realtime(event: &ProviderEvent) -> Option<RealtimeEvent> {
+    match event {
+        ProviderEvent::TextDelta { block, text } => {
+            Some(RealtimeEvent::TextDelta { block: *block, text: text.clone() })
+        }
+        ProviderEvent::ReasoningDelta { block, text } => {
+            Some(RealtimeEvent::ReasoningDelta { block: *block, text: text.clone() })
+        }
+        ProviderEvent::ToolCallStarted { block, id, name } => Some(RealtimeEvent::ToolCallStarted {
+            block: *block,
+            id: ToolCallId::from(id.clone()),
+            name: name.clone(),
+        }),
+        ProviderEvent::UsageUpdated(usage) => Some(RealtimeEvent::UsageUpdated { usage: *usage }),
+        _ => None,
+    }
+}
+
+async fn execute_tool(
+    params: &LoopParams,
+    seq: &Arc<AtomicU64>,
+    turn_id: &TurnId,
+    call_id: ToolCallId,
+    name: &str,
+    arguments: serde_json::Value,
+) -> ToolResultPayload {
+    let Some(tool) = params.tools.iter().find(|t| t.spec().name == name) else {
+        return ToolResultPayload {
+            call_id,
+            is_error: true,
+            text: format!("unknown tool: {name}"),
+        };
+    };
+
+    let context = ToolContext {
+        session_id: params.session_id.clone(),
+        run_id: params.run_id.clone(),
+        turn_id: turn_id.clone(),
+        call_id: call_id.clone(),
+    };
+
+    let prepared = match tool.prepare(arguments, &context).await {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            return ToolResultPayload {
+                call_id,
+                is_error: true,
+                text: format!("prepare failed: {error}"),
+            }
+        }
+    };
+
+    let (progress_tx, mut progress_rx) = mpsc::channel::<ToolProgress>(16);
+    let exec = ToolExecutionContext { cancel: params.cancel.clone(), progress: progress_tx };
+    let tool = tool.clone();
+    let join = tokio::spawn(async move { tool.execute(prepared, exec).await });
+
+    let session_id = params.session_id.clone();
+    let branch_id = params.branch_id.clone();
+    let run_id = params.run_id.clone();
+    let events = params.events.clone();
+    let drainer_seq = seq.clone();
+    let drainer_call_id = call_id.clone();
+    let drainer = tokio::spawn(async move {
+        while let Some(progress) = progress_rx.recv().await {
+            let run_seq = drainer_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let _ = events
+                .send(EventEnvelope {
+                    session_id: session_id.clone(),
+                    branch_id: branch_id.clone(),
+                    run_id: Some(run_id.clone()),
+                    revision: 0,
+                    run_seq: Some(run_seq),
+                    payload: RealtimeEvent::ToolProgress {
+                        call_id: drainer_call_id.clone(),
+                        message: progress.message,
+                    },
+                })
+                .await;
+        }
+    });
+
+    let result = join.await;
+    let _ = drainer.await;
+    match result {
+        Ok(Ok(output)) => {
+            ToolResultPayload { call_id, is_error: output.is_error, text: output.text }
+        }
+        Ok(Err(error)) => ToolResultPayload {
+            call_id,
+            is_error: true,
+            text: format!("tool error: {error}"),
+        },
+        Err(join_error) => ToolResultPayload {
+            call_id,
+            is_error: true,
+            text: format!("tool task failed: {join_error}"),
+        },
+    }
+}
+
+async fn emit(params: &LoopParams, seq: &Arc<AtomicU64>, payload: RealtimeEvent) {
+    let run_seq = seq.fetch_add(1, Ordering::SeqCst) + 1;
+    let _ = params
+        .events
+        .send(EventEnvelope {
+            session_id: params.session_id.clone(),
+            branch_id: params.branch_id.clone(),
+            run_id: Some(params.run_id.clone()),
+            revision: 0,
+            run_seq: Some(run_seq),
+            payload,
+        })
+        .await;
+}
+
+async fn finish(params: &LoopParams, seq: &Arc<AtomicU64>, outcome: LoopOutcome) -> LoopOutcome {
+    let terminal = match &outcome {
+        LoopOutcome::Completed { .. } => RealtimeEvent::RunCompleted,
+        LoopOutcome::Failed { reason, .. } => {
+            RealtimeEvent::RunFailed { reason: reason.clone() }
+        }
+        LoopOutcome::Cancelled { .. } => RealtimeEvent::RunCancelled,
+    };
+    emit(params, seq, terminal).await;
+    outcome
+}
