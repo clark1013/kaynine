@@ -247,8 +247,9 @@ async fn drive_turns(
         emit(params, seq, RealtimeEvent::TurnStarted { turn }).await;
 
         let mut request = request;
-        let stream = loop {
-            match params
+        let assembled = loop {
+            // Stream establishment (retry on a pre-output ContextOverflow).
+            let stream = match params
                 .provider
                 .stream(
                     request.clone(),
@@ -257,31 +258,33 @@ async fn drive_turns(
                 )
                 .await
             {
-                Ok(stream) => break stream,
+                Ok(stream) => stream,
                 Err(ProviderError::Cancelled) => {
                     return LoopOutcome::Cancelled {
                         messages: std::mem::take(produced),
                     }
                 }
-                // ContextOverflow before any semantic output: one forced
-                // compaction, then a single re-invocation (SPEC §10).
-                Err(ProviderError::ContextOverflow)
-                    if !overflow_retried && params.compaction.is_some() =>
-                {
-                    overflow_retried = true;
-                    match forced_compaction(params, specs, &system_prompt, &mut working, &mut chain)
-                        .await
+                Err(ProviderError::ContextOverflow) => {
+                    match overflow_retry(
+                        params,
+                        specs,
+                        &system_prompt,
+                        &mut working,
+                        &mut chain,
+                        &mut overflow_retried,
+                    )
+                    .await
                     {
-                        ForcedCompaction::Succeeded { next_request } => {
+                        OverflowRetry::Retried { next_request } => {
                             request = next_request;
                             continue;
                         }
-                        ForcedCompaction::Cancelled => {
+                        OverflowRetry::Cancelled => {
                             return LoopOutcome::Cancelled {
                                 messages: std::mem::take(produced),
                             }
                         }
-                        ForcedCompaction::Failed => {
+                        OverflowRetry::Exhausted => {
                             return LoopOutcome::Failed {
                                 reason: RunFailureReason::Provider(ProviderError::ContextOverflow),
                                 messages: std::mem::take(produced),
@@ -295,20 +298,49 @@ async fn drive_turns(
                         messages: std::mem::take(produced),
                     }
                 }
-            }
-        };
-
-        let assembled = match consume_stream(params, seq, stream).await {
-            StreamOutcome::Assembled(a) => a,
-            StreamOutcome::Cancelled => {
-                return LoopOutcome::Cancelled {
-                    messages: std::mem::take(produced),
+            };
+            match consume_stream(params, seq, stream).await {
+                StreamOutcome::Assembled(assembled) => break assembled,
+                StreamOutcome::Cancelled => {
+                    return LoopOutcome::Cancelled {
+                        messages: std::mem::take(produced),
+                    }
                 }
-            }
-            StreamOutcome::Failed(error) => {
-                return LoopOutcome::Failed {
-                    reason: RunFailureReason::Provider(error),
-                    messages: std::mem::take(produced),
+                // Overflow before any semantic output has the same single
+                // forced-compaction retry (SPEC §10).
+                StreamOutcome::Overflow => {
+                    match overflow_retry(
+                        params,
+                        specs,
+                        &system_prompt,
+                        &mut working,
+                        &mut chain,
+                        &mut overflow_retried,
+                    )
+                    .await
+                    {
+                        OverflowRetry::Retried { next_request } => {
+                            request = next_request;
+                            continue;
+                        }
+                        OverflowRetry::Cancelled => {
+                            return LoopOutcome::Cancelled {
+                                messages: std::mem::take(produced),
+                            }
+                        }
+                        OverflowRetry::Exhausted => {
+                            return LoopOutcome::Failed {
+                                reason: RunFailureReason::Provider(ProviderError::ContextOverflow),
+                                messages: std::mem::take(produced),
+                            }
+                        }
+                    }
+                }
+                StreamOutcome::Failed(error) => {
+                    return LoopOutcome::Failed {
+                        reason: RunFailureReason::Provider(error),
+                        messages: std::mem::take(produced),
+                    }
                 }
             }
         };
@@ -785,6 +817,35 @@ enum ForcedCompaction {
     Failed,
 }
 
+/// Guard around the single forced compaction after a provider
+/// ContextOverflow (SPEC §10): transparent to the caller unless compaction
+/// is impossible.
+enum OverflowRetry {
+    Retried { next_request: ModelRequest },
+    Cancelled,
+    Exhausted,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn overflow_retry(
+    params: &LoopParams,
+    specs: &[ToolSpec],
+    system_prompt: &str,
+    working: &mut Vec<Message>,
+    chain: &mut Vec<ModelMessage>,
+    overflow_retried: &mut bool,
+) -> OverflowRetry {
+    if *overflow_retried || params.compaction.is_none() {
+        return OverflowRetry::Exhausted;
+    }
+    *overflow_retried = true;
+    match forced_compaction(params, specs, system_prompt, working, chain).await {
+        ForcedCompaction::Succeeded { next_request } => OverflowRetry::Retried { next_request },
+        ForcedCompaction::Cancelled => OverflowRetry::Cancelled,
+        ForcedCompaction::Failed => OverflowRetry::Exhausted,
+    }
+}
+
 /// One forced compaction attempt ignoring the trigger threshold. Failure of
 /// any step fails the run with the original ContextOverflow; the working
 /// context is never silently dropped.
@@ -891,6 +952,8 @@ async fn drain_steer(
 enum StreamOutcome {
     Assembled(Assembled),
     Cancelled,
+    /// ContextOverflow surfaced before any stream output.
+    Overflow,
     Failed(ProviderError),
 }
 
@@ -900,6 +963,9 @@ async fn consume_stream(
     mut stream: ProviderStream,
 ) -> StreamOutcome {
     let mut assembler = ResponseAssembler::new();
+    // Any received event means the request was accepted; an overflow after
+    // that is a mid-stream failure, not retryable (existing rule).
+    let mut saw_output = false;
     loop {
         let item = tokio::select! {
             biased;
@@ -918,6 +984,7 @@ async fn consume_stream(
                 };
             }
             Some(Ok(event)) => {
+                saw_output = true;
                 if let Some(realtime) = to_realtime(&event) {
                     emit(params, seq, realtime).await;
                 }
@@ -927,6 +994,7 @@ async fn consume_stream(
             }
             Some(Err(error)) => match error {
                 ProviderError::Cancelled => return StreamOutcome::Cancelled,
+                ProviderError::ContextOverflow if !saw_output => return StreamOutcome::Overflow,
                 other => return StreamOutcome::Failed(other),
             },
         }
