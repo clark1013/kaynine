@@ -376,7 +376,7 @@ pub(crate) fn apply_event(
         AuthoritativeEvent::RunStarted { run } => {
             tx.execute(
                 "INSERT INTO runs (run_id, session_id, branch_id, state, model, reasoning, failure, started_at_unix) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, CASE WHEN ?8 = 0 THEN (SELECT unixepoch()) ELSE ?8 END)",
                 rusqlite::params![
                     run.run_id.0,
                     run.session_id.0,
