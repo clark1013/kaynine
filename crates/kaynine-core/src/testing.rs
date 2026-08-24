@@ -86,27 +86,32 @@ impl ModelProvider for FakeProvider {
         &self,
         request: ModelRequest,
         _credentials: &dyn CredentialProvider,
-        _cancel: CancellationToken,
+        cancel: CancellationToken,
     ) -> Result<ProviderStream, ProviderError> {
-        self.requests.lock().unwrap().push(request);
-        let script = self
-            .scripts
-            .lock()
-            .unwrap()
-            .pop_front()
-            .unwrap_or_else(|| {
-                ScriptedResponse::Error(ProviderError::Unknown("no scripted response".into()))
-            });
+        let script = {
+            let mut scripts = self.scripts.lock().unwrap();
+            self.requests.lock().unwrap().push(request);
+            scripts
+                .pop_front()
+                .unwrap_or_else(|| {
+                    ScriptedResponse::Error(ProviderError::Unknown("no scripted response".into()))
+                })
+        };
         let stream = match script {
             ScriptedResponse::Events(events) => futures::stream::iter(
                 events.into_iter().map(Ok).collect::<Vec<_>>(),
             )
             .boxed(),
-            ScriptedResponse::EventsThenHang(events) => futures::stream::iter(
-                events.into_iter().map(Ok).collect::<Vec<_>>(),
-            )
-            .chain(futures::stream::pending())
-            .boxed(),
+            ScriptedResponse::EventsThenHang(events) => {
+                let cancel = cancel.clone();
+                futures::stream::iter(events.into_iter().map(Ok).collect::<Vec<_>>())
+                    .chain(futures::stream::once(async move {
+                        cancel.cancelled().await;
+                        Err(ProviderError::Cancelled)
+                    }))
+                    .chain(futures::stream::pending())
+                    .boxed()
+            }
             ScriptedResponse::EventsThenError(events, error) => {
                 let mut items: Vec<Result<ProviderEvent, ProviderError>> =
                     events.into_iter().map(Ok).collect();
@@ -116,7 +121,15 @@ impl ModelProvider for FakeProvider {
             ScriptedResponse::Error(error) => {
                 futures::stream::iter(vec![Err(error)]).boxed()
             }
-            ScriptedResponse::Hang => futures::stream::pending().boxed(),
+            ScriptedResponse::Hang => {
+                let cancel = cancel.clone();
+                futures::stream::once(async move {
+                    cancel.cancelled().await;
+                    Err(ProviderError::Cancelled)
+                })
+                .chain(futures::stream::pending())
+                .boxed()
+            }
         };
         Ok(stream)
     }
@@ -292,10 +305,7 @@ mod tests {
 
         let cancel = CancellationToken::new();
         let creds = FakeCredentialProvider::default();
-        let mut stream = provider
-            .stream(request(), &creds, cancel.clone())
-            .await
-            .unwrap();
+        let mut stream = provider.stream(request(), &creds, cancel.clone()).await.unwrap();
         use futures::StreamExt;
         let first = stream.next().await.unwrap().unwrap();
         assert!(matches!(first, ProviderEvent::ResponseStarted));
@@ -309,6 +319,25 @@ mod tests {
             second_stream.next().await.unwrap().unwrap_err(),
             ProviderError::Network(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn hang_stream_yields_cancelled_error_when_cancelled() {
+        let provider = FakeProvider::new(ModelCapabilities {
+            context_tokens: 100_000,
+            max_output_tokens: 4_096,
+            supports_tools: true,
+            supports_images: true,
+            supports_reasoning: true,
+        });
+        provider.push_hang();
+        let cancel = CancellationToken::new();
+        let creds = FakeCredentialProvider::default();
+        let mut stream = provider.stream(request(), &creds, cancel.clone()).await.unwrap();
+        cancel.cancel();
+        use futures::StreamExt;
+        let item = stream.next().await.unwrap();
+        assert!(matches!(item, Err(ProviderError::Cancelled)));
     }
 
     #[tokio::test]
