@@ -301,6 +301,101 @@ async fn atomicity_on_invalid_reference() {
     assert_eq!(store.raw_scalar("SELECT COUNT(*) FROM tool_calls"), 0);
 }
 
+// ---------- Task 5: writer lease ----------
+
+#[tokio::test]
+async fn first_acquire_returns_generation_one() {
+    let (store, path) = fresh_store().await;
+    store.create_session(create_request()).await.expect("create");
+    let lease = store
+        .acquire_lease(&session_id(), "owner-a", 60)
+        .await
+        .expect("acquire");
+    assert_eq!(
+        lease,
+        LeaseOwner {
+            owner_id: "owner-a".to_string(),
+            generation: 1,
+        }
+    );
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn second_owner_acquire_while_held_returns_session_busy() {
+    let (store, path) = fresh_store().await;
+    store.create_session(create_request()).await.expect("create");
+    store
+        .acquire_lease(&session_id(), "owner-a", 60)
+        .await
+        .expect("acquire");
+    let result = store.acquire_lease(&session_id(), "owner-b", 60).await;
+    assert_eq!(result.unwrap_err(), KaynineError::SessionBusy);
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn takeover_after_expiry_increments_generation() {
+    let (store, path) = fresh_store().await;
+    store.create_session(create_request()).await.expect("create");
+    let original = store
+        .acquire_lease(&session_id(), "owner-a", 60)
+        .await
+        .expect("acquire");
+    store.raw_exec("UPDATE writer_leases SET expires_at_unix = 0");
+    let takeover = store
+        .acquire_lease(&session_id(), "owner-b", 60)
+        .await
+        .expect("takeover");
+    assert_eq!(
+        takeover,
+        LeaseOwner {
+            owner_id: "owner-b".to_string(),
+            generation: 2,
+        }
+    );
+    let renewed = store
+        .renew_lease(&session_id(), &original, 60)
+        .await
+        .expect("renew call");
+    assert!(!renewed);
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn renew_extends_and_release_allows_reacquire() {
+    let (store, path) = fresh_store().await;
+    store.create_session(create_request()).await.expect("create");
+    let lease = store
+        .acquire_lease(&session_id(), "owner-a", 60)
+        .await
+        .expect("acquire");
+    assert!(
+        store
+            .renew_lease(&session_id(), &lease, 60)
+            .await
+            .expect("renew")
+    );
+    store
+        .release_lease(&session_id(), &lease)
+        .await
+        .expect("release");
+    // release deletes the lease row, so the next acquire starts a fresh lease
+    // at generation 1 rather than continuing the generation counter.
+    let reacquired = store
+        .acquire_lease(&session_id(), "owner-b", 60)
+        .await
+        .expect("reacquire");
+    assert_eq!(
+        reacquired,
+        LeaseOwner {
+            owner_id: "owner-b".to_string(),
+            generation: 1,
+        }
+    );
+    cleanup(&path);
+}
+
 // ---------- Task 4: command idempotency, blobs, fork ----------
 
 #[tokio::test]
