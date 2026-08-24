@@ -5,15 +5,16 @@
 use crate::run::{self, build_snapshot};
 use crate::service::{
     ActiveRunInfo, CancelOutcome, CancelRequest, ReleaseOutcome, RunAccepted, SessionSnapshot,
-    StartRunRequest,
+    StartRunRequest, UpdateSessionRequest,
 };
 use kaynine_core::error::KaynineError;
 use kaynine_core::event::{EventEnvelope, RealtimeEvent};
 use kaynine_core::ids::{ModelId, RunId, SessionId};
-use kaynine_core::store::{LeaseOwner, SessionStore};
+use kaynine_core::store::{LeaseOwner, SessionRecord, SessionStore};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -21,6 +22,9 @@ use tokio_util::sync::CancellationToken;
 const LEASE_TTL_SECS: i64 = 60;
 const RENEW_INTERVAL_SECS: u64 = 20;
 const BROADCAST_CAPACITY: usize = 256;
+
+/// Per-actor shutdown result: (cancelled run ids, interrupted run ids).
+pub(crate) type ActorShutdownOutcome = (Vec<RunId>, Vec<RunId>);
 
 pub(crate) enum ActorCommand {
     StartRun {
@@ -34,17 +38,21 @@ pub(crate) enum ActorCommand {
     Snapshot {
         reply: oneshot::Sender<Result<SessionSnapshot, KaynineError>>,
     },
-    // Constructed by shutdown/watch_session, which arrive in batch C.
-    #[allow(dead_code)]
+    UpdateSession {
+        request: UpdateSessionRequest,
+        reply: oneshot::Sender<Result<SessionRecord, KaynineError>>,
+    },
     Shutdown {
-        reply: oneshot::Sender<Result<(), KaynineError>>,
+        grace: Duration,
+        reply: oneshot::Sender<Result<ActorShutdownOutcome, KaynineError>>,
     },
     Release {
         reply: oneshot::Sender<Result<ReleaseOutcome, KaynineError>>,
     },
-    #[allow(dead_code)]
     Subscribe {
-        reply: oneshot::Sender<broadcast::Receiver<EventEnvelope<RealtimeEvent>>>,
+        reply: oneshot::Sender<
+            Result<broadcast::Receiver<EventEnvelope<RealtimeEvent>>, KaynineError>,
+        >,
     },
 }
 
@@ -74,6 +82,8 @@ pub(crate) struct ActorState {
     pub(crate) active: Option<ActiveRun>,
     pub(crate) event_tx: broadcast::Sender<EventEnvelope<RealtimeEvent>>,
     pub(crate) shutting: bool,
+    /// Cancels the background lease-renewal task; owned by the actor task.
+    pub(crate) renew_stop: CancellationToken,
     /// Highest realtime run_seq forwarded for the active run (batch C uses
     /// this for snapshot.last_run_seq).
     pub(crate) run_seq: Arc<AtomicU64>,
@@ -175,6 +185,7 @@ pub(crate) fn spawn(
             active: None,
             event_tx,
             shutting: false,
+            renew_stop: renew_stop.clone(),
             run_seq: Arc::new(AtomicU64::new(0)),
         };
 
@@ -206,11 +217,14 @@ pub(crate) fn spawn(
                     .await;
                     let _ = reply.send(snapshot);
                 }
-                ActorCommand::Shutdown { reply } => {
-                    // Full shutdown semantics arrive in batch C; the minimal
-                    // version stops the actor and releases the lease.
+                ActorCommand::UpdateSession { request, reply } => {
+                    run::handle_update_session(&mut state, request, reply).await;
+                }
+                ActorCommand::Shutdown { grace, reply } => {
                     state.shutting = true;
-                    let _ = reply.send(Ok(()));
+                    let outcome = run::handle_shutdown_actor(&mut state, grace).await;
+                    teardown(&mut state, &registry, &handle).await;
+                    let _ = reply.send(Ok(outcome));
                     exiting = true;
                 }
                 ActorCommand::Release { reply } => {
@@ -218,11 +232,12 @@ pub(crate) fn spawn(
                         let _ = reply.send(Ok(ReleaseOutcome::RunAlreadyActive));
                         continue;
                     }
+                    teardown(&mut state, &registry, &handle).await;
                     let _ = reply.send(Ok(ReleaseOutcome::Released));
                     exiting = true;
                 }
                 ActorCommand::Subscribe { reply } => {
-                    let _ = reply.send(state.event_tx.subscribe());
+                    let _ = reply.send(Ok(state.event_tx.subscribe()));
                 }
             }
             if exiting {
@@ -230,16 +245,26 @@ pub(crate) fn spawn(
             }
         }
 
-        renew_stop.cancel();
-        let _ = store.release_lease(&session_id, &owner).await;
-        let mut actors = registry.lock().expect("actor registry mutex poisoned");
-        if actors
-            .get(&session_id)
-            .is_some_and(|current| current.actor_id == handle.actor_id)
-        {
-            actors.remove(&session_id);
-        }
+        teardown(&mut state, &registry, &handle).await;
     });
+}
+
+/// Stops lease renewal, releases the writer lease, and deregisters the
+/// actor. Idempotent: a second call (loop-exit path after Release/Shutdown
+/// already tore down) is a no-op apart from a harmless extra lease release.
+async fn teardown(state: &mut ActorState, registry: &ActorRegistry, handle: &ActorHandle) {
+    state.renew_stop.cancel();
+    let _ = state
+        .store
+        .release_lease(&state.session_id, &state.owner)
+        .await;
+    let mut actors = registry.lock().expect("actor registry mutex poisoned");
+    if actors
+        .get(&state.session_id)
+        .is_some_and(|current| current.actor_id == handle.actor_id)
+    {
+        actors.remove(&state.session_id);
+    }
 }
 
 impl ActorState {
@@ -273,15 +298,17 @@ async fn fail_pending(
             ActorCommand::Snapshot { reply } => {
                 let _ = reply.send(Err(error.clone()));
             }
-            ActorCommand::Shutdown { reply } => {
+            ActorCommand::UpdateSession { reply, .. } => {
+                let _ = reply.send(Err(error.clone()));
+            }
+            ActorCommand::Shutdown { reply, .. } => {
                 let _ = reply.send(Err(error.clone()));
             }
             ActorCommand::Release { reply } => {
                 let _ = reply.send(Ok(ReleaseOutcome::NotFound));
             }
             ActorCommand::Subscribe { reply } => {
-                // Nothing was ever broadcast; close the channel via drop.
-                drop(reply);
+                let _ = reply.send(Err(error.clone()));
             }
         }
     }

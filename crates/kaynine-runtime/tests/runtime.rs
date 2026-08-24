@@ -1,12 +1,16 @@
 use kaynine_core::budget::BudgetPolicy;
 use kaynine_core::error::KaynineError;
+use kaynine_core::event::RealtimeEvent;
 use kaynine_core::ids::{BranchId, ModelId, SessionId};
 use kaynine_core::message::{ContentBlock, FinishReason, Message};
 use kaynine_core::provider::{ModelCapabilities, ProviderEvent, ReasoningLevel};
 use kaynine_core::store::{CreateSessionRequest, RunState, SessionStore, ToolCallState};
 use kaynine_core::testing::{FakeCredentialProvider, FakeProvider, FakeTokenCounter, ScriptedTool};
 use kaynine_core::tool::Tool;
-use kaynine_runtime::{AgentRuntime, CancelOutcome, CancelRequest, StartRunRequest};
+use kaynine_runtime::{
+    AgentRuntime, CancelOutcome, CancelRequest, ReleaseOutcome, StartRunRequest, SubscriptionItem,
+    UpdateSessionRequest,
+};
 use kaynine_store::sqlite::SqliteStore;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -365,4 +369,199 @@ async fn image_content_rejected_until_blob_upload_exists() {
     });
     let error = runtime.start_run(request).await.unwrap_err();
     assert_eq!(error, KaynineError::InvalidRequest);
+}
+
+#[tokio::test]
+async fn subscription_first_item_is_snapshot_then_events() {
+    let (runtime, _store, sid, _db) = setup().await;
+    let provider = Arc::new(FakeProvider::new(caps()));
+    provider.push_events(text_events("hi there"));
+
+    let mut subscription = runtime.watch_session(&sid).await.expect("watch");
+    runtime
+        .start_run(start_request(provider, vec![]))
+        .await
+        .expect("start_run accepted");
+
+    let first = subscription.next().await.expect("first item");
+    assert!(
+        matches!(first, SubscriptionItem::Snapshot(_)),
+        "first item must be a snapshot"
+    );
+
+    let mut saw_turn_started = false;
+    let mut saw_text_delta = false;
+    let mut last_seq = 0u64;
+    loop {
+        let item = tokio::time::timeout(Duration::from_secs(5), subscription.next())
+            .await
+            .expect("timed out waiting for subscription item")
+            .expect("stream closed");
+        match item {
+            SubscriptionItem::Event(envelope) => {
+                assert!(envelope.revision > 0);
+                if let Some(seq) = envelope.run_seq {
+                    assert!(seq > last_seq, "run_seq must strictly increase");
+                    last_seq = seq;
+                }
+                match envelope.payload {
+                    RealtimeEvent::TurnStarted { .. } => saw_turn_started = true,
+                    RealtimeEvent::TextDelta { .. } => saw_text_delta = true,
+                    RealtimeEvent::RunCompleted => break,
+                    _ => {}
+                }
+            }
+            _ => panic!("unexpected item before RunCompleted"),
+        }
+    }
+    assert!(saw_turn_started);
+    assert!(saw_text_delta);
+}
+
+#[tokio::test]
+async fn slow_consumer_gets_resync_required() {
+    let (runtime, _store, sid, _db) = setup().await;
+    let provider = Arc::new(FakeProvider::new(caps()));
+    let mut flood = vec![ProviderEvent::ResponseStarted];
+    for _ in 0..300 {
+        flood.push(ProviderEvent::TextDelta {
+            block: 0,
+            text: "x".to_string(),
+        });
+    }
+    flood.push(ProviderEvent::ResponseCompleted {
+        finish_reason: FinishReason::Stop,
+    });
+    provider.push_events(flood);
+
+    let mut subscription = runtime.watch_session(&sid).await.expect("watch");
+    runtime
+        .start_run(start_request(provider, vec![]))
+        .await
+        .expect("start_run accepted");
+    // Let the run finish while the consumer holds everything unread; 304
+    // realtime events overflow the 256-slot broadcast buffer.
+    wait_until_idle(&runtime, &sid, 6).await;
+
+    let mut saw_resync = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(tokio::time::Instant::now() < deadline, "no resync observed");
+        let item = subscription.next().await.expect("stream closed");
+        match item {
+            SubscriptionItem::Snapshot(_) if saw_resync => break,
+            SubscriptionItem::ResyncRequired => saw_resync = true,
+            SubscriptionItem::Snapshot(_) | SubscriptionItem::Event(_) => {}
+        }
+    }
+    assert!(saw_resync);
+}
+
+#[tokio::test]
+async fn update_session_changes_model_when_idle() {
+    let (runtime, _store, sid, _db) = setup().await;
+    let provider = Arc::new(FakeProvider::new(caps()));
+    provider.push_events(text_events("ok"));
+    runtime
+        .start_run(start_request(provider.clone(), vec![]))
+        .await
+        .unwrap();
+    wait_until_idle(&runtime, &sid, 6).await;
+
+    let record = runtime
+        .update_session(UpdateSessionRequest {
+            command_id: Some(format!("cmd-{}", uuid::Uuid::new_v4())),
+            session_id: sid.clone(),
+            default_model: Some(ModelId::from("model-2")),
+            reasoning: Some(ReasoningLevel::High),
+            metadata: Some(serde_json::json!({"theme": "dark"})),
+        })
+        .await
+        .expect("update_session");
+    assert_eq!(record.default_model, ModelId::from("model-2"));
+    assert_eq!(record.metadata, serde_json::json!({"theme": "dark"}));
+    assert_eq!(record.current_revision, 8); // 6 run events + ModelChanged + SessionMetadataUpdated
+
+    // Active run blocks the update.
+    provider.push_hang();
+    runtime
+        .start_run(start_request(provider, vec![]))
+        .await
+        .unwrap();
+    let busy = runtime
+        .update_session(UpdateSessionRequest {
+            command_id: Some(format!("cmd-{}", uuid::Uuid::new_v4())),
+            session_id: sid.clone(),
+            default_model: Some(ModelId::from("model-3")),
+            reasoning: None,
+            metadata: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(busy, KaynineError::SessionBusy);
+}
+
+#[tokio::test]
+async fn release_and_reacquire() {
+    let (runtime, _store, sid, _db) = setup().await;
+    let provider = Arc::new(FakeProvider::new(caps()));
+    provider.push_events(text_events("first"));
+    runtime
+        .start_run(start_request(provider.clone(), vec![]))
+        .await
+        .unwrap();
+    wait_until_idle(&runtime, &sid, 6).await;
+
+    assert_eq!(
+        runtime.release_session(&sid).await.unwrap(),
+        ReleaseOutcome::Released
+    );
+
+    // A fresh actor (new lease + recovery) serves the next run.
+    provider.push_events(text_events("second"));
+    runtime
+        .start_run(start_request(provider.clone(), vec![]))
+        .await
+        .expect("start_run after release");
+    wait_until_idle(&runtime, &sid, 12).await;
+
+    // Release with an active run is refused.
+    provider.push_hang();
+    runtime
+        .start_run(start_request(provider, vec![]))
+        .await
+        .unwrap();
+    assert_eq!(
+        runtime.release_session(&sid).await.unwrap(),
+        ReleaseOutcome::RunAlreadyActive
+    );
+}
+
+#[tokio::test]
+async fn shutdown_cancels_active_and_releases() {
+    let (runtime, store, sid, _db) = setup().await;
+    let provider = Arc::new(FakeProvider::new(caps()));
+    provider.push_hang();
+    let accepted = runtime
+        .start_run(start_request(provider, vec![]))
+        .await
+        .expect("start_run accepted");
+
+    let report = runtime
+        .shutdown(Duration::from_secs(2))
+        .await
+        .expect("shutdown");
+    assert!(report.cancelled_runs.contains(&accepted.run_id));
+    assert!(report.interrupted_runs.is_empty());
+    assert!(report.released_sessions >= 1);
+
+    let run = store.get_run(&accepted.run_id).await.unwrap().unwrap();
+    assert_eq!(run.state, RunState::Cancelled);
+
+    // Lease was released: a brand-new runtime on the same store can acquire
+    // the lease, recover, and serve commands.
+    let runtime2 = AgentRuntime::new(store.clone());
+    let snapshot = runtime2.get_snapshot(&sid).await.expect("snapshot after");
+    // user, run_started, turn_started, run_terminal.
+    assert_eq!(snapshot.current_revision, 4);
 }

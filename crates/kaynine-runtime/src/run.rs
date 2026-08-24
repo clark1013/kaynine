@@ -8,8 +8,11 @@
 //! at forward time ("实时事件的 revision 取发出时最近一次已提交的
 //! Revision"). `RunHooksImpl` below is persistence-only.
 
-use crate::actor::ActorState;
-use crate::service::{CancelOutcome, CancelRequest, RunAccepted, SessionSnapshot, StartRunRequest};
+use crate::actor::{ActiveRun, ActorState};
+use crate::service::{
+    CancelOutcome, CancelRequest, RunAccepted, SessionSnapshot, StartRunRequest,
+    UpdateSessionRequest,
+};
 use async_trait::async_trait;
 use kaynine_core::agent_loop::{run_agent_loop, LoopOutcome, LoopParams, RunHooks};
 use kaynine_core::error::{KaynineError, RunFailureReason};
@@ -19,7 +22,7 @@ use kaynine_core::message::{ContentBlock, FinishReason, Message, ToolResultPaylo
 use kaynine_core::provider::{GenerationOptions, ReasoningLevel};
 use kaynine_core::store::{
     AppendOutcome, AuthoritativeEvent, CommandOutcome, CommandRecord, EntryRecord, LeaseOwner,
-    RunRecord, RunState, SessionStore, SteerState, ToolCallRecord, ToolCallState,
+    RunRecord, RunState, SessionRecord, SessionStore, SteerState, ToolCallRecord, ToolCallState,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -302,6 +305,161 @@ fn start_run_hash(request: &StartRunRequest) -> String {
     .to_string()
 }
 
+pub(crate) async fn handle_update_session(
+    state: &mut ActorState,
+    request: UpdateSessionRequest,
+    reply: oneshot::Sender<Result<SessionRecord, KaynineError>>,
+) {
+    let _ = reply.send(update_session(state, request).await);
+}
+
+async fn update_session(
+    state: &mut ActorState,
+    request: UpdateSessionRequest,
+) -> Result<SessionRecord, KaynineError> {
+    if state.active.as_ref().is_some_and(|a| !a.join.is_finished()) {
+        return Err(KaynineError::SessionBusy);
+    }
+    state.active = None;
+
+    let command = match &request.command_id {
+        Some(command_id) => {
+            let record = CommandRecord {
+                command_id: command_id.clone(),
+                kind: "update_session".to_string(),
+                request_hash: serde_json::json!({
+                    "session_id": request.session_id,
+                    "default_model": request.default_model,
+                    "reasoning": request.reasoning,
+                    "metadata": request.metadata,
+                })
+                .to_string(),
+                result: None,
+            };
+            match state.store.record_command(record.clone()).await? {
+                CommandOutcome::Accepted => Some(record),
+                CommandOutcome::Duplicate(record) => {
+                    return match record.result {
+                        Some(result) => serde_json::from_value::<SessionRecord>(result)
+                            .map_err(|_| KaynineError::Internal),
+                        None => Err(KaynineError::Internal),
+                    };
+                }
+                CommandOutcome::Conflict => return Err(KaynineError::IdempotencyConflict),
+            }
+        }
+        None => None,
+    };
+
+    let session = state
+        .store
+        .get_session(&request.session_id)
+        .await?
+        .ok_or(KaynineError::SessionNotFound)?;
+
+    let mut events = Vec::new();
+    if request.default_model.is_some() || request.reasoning.is_some() {
+        events.push(AuthoritativeEvent::ModelChanged {
+            model: request
+                .default_model
+                .clone()
+                .unwrap_or_else(|| session.default_model.clone()),
+            reasoning: request.reasoning.unwrap_or(ReasoningLevel::Off),
+        });
+    }
+    if let Some(metadata) = request.metadata.clone() {
+        events.push(AuthoritativeEvent::SessionMetadataUpdated { metadata });
+    }
+    if events.is_empty() {
+        return Ok(session);
+    }
+
+    let expected = *state.revision.lock().await;
+    let new_revision = match state
+        .store
+        .append_events(
+            &request.session_id,
+            expected,
+            &state.owner,
+            events,
+            Vec::new(),
+        )
+        .await
+    {
+        Ok(AppendOutcome::Appended { new_revision }) => new_revision,
+        Ok(AppendOutcome::RevisionConflict { current_revision }) => {
+            *state.revision.lock().await = current_revision;
+            return Err(KaynineError::RevisionConflict);
+        }
+        Ok(_) => return Err(KaynineError::Internal),
+        Err(error) => return Err(error),
+    };
+    *state.revision.lock().await = new_revision;
+
+    let refreshed = state
+        .store
+        .get_session(&request.session_id)
+        .await?
+        .ok_or(KaynineError::SessionNotFound)?;
+    if let Some(command) = command {
+        if let Err(error) = state
+            .store
+            .complete_command(
+                &command.command_id,
+                serde_json::to_value(&refreshed).map_err(|_| KaynineError::Internal)?,
+            )
+            .await
+        {
+            tracing::error!(?error, command_id = %command.command_id, "update_session command result write failed");
+        }
+    }
+    Ok(refreshed)
+}
+
+/// Cancels the actor's active run and waits up to `grace` for it to append
+/// its own terminal. Returns (cancelled, interrupted) run ids; interrupted
+/// runs get an `Interrupted` terminal appended here because their task
+/// outlived the grace period.
+pub(crate) async fn handle_shutdown_actor(
+    state: &mut ActorState,
+    grace: Duration,
+) -> (Vec<RunId>, Vec<RunId>) {
+    let mut cancelled = Vec::new();
+    let mut interrupted = Vec::new();
+    if let Some(active) = state.active.take() {
+        let ActiveRun {
+            run_id,
+            cancel,
+            join,
+            ..
+        } = active;
+        if !join.is_finished() {
+            cancel.cancel();
+            let mut join = Box::pin(join);
+            match tokio::time::timeout(grace, join.as_mut()).await {
+                Ok(_) => cancelled.push(run_id.clone()),
+                Err(_) => {
+                    append_terminal(
+                        &state.store,
+                        &state.session_id,
+                        &state.owner,
+                        &state.revision,
+                        &run_id,
+                        RunState::Interrupted,
+                        None,
+                    )
+                    .await;
+                    // The detached loop task must not append a competing
+                    // terminal after our Interrupted write.
+                    join.abort();
+                    interrupted.push(run_id);
+                }
+            }
+        }
+    }
+    (cancelled, interrupted)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_run_task(
     store: Arc<dyn SessionStore>,
@@ -417,7 +575,7 @@ fn spawn_run_task(
     })
 }
 
-async fn append_terminal(
+pub(crate) async fn append_terminal(
     store: &Arc<dyn SessionStore>,
     session_id: &SessionId,
     owner: &LeaseOwner,

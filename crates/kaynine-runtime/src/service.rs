@@ -103,10 +103,12 @@ pub struct ShutdownReport {
     pub released_sessions: usize,
 }
 
-/// Items a subscription yields. `Snapshot` first (atomically with
-/// registration, batch C), then `Event`s; `ResyncRequired` when the consumer
-/// lagged past the broadcast capacity.
-#[allow(dead_code)] // Snapshot/ResyncRequired are wired up in batch C
+/// Items a subscription yields: the authoritative `Snapshot` first, then
+/// live `Event`s. `ResyncRequired` appears when the consumer lagged past the
+/// broadcast capacity; the following `next()` returns a fresh `Snapshot`.
+/// Events between the initial registration and the snapshot (or spanning a
+/// resync) can be delivered both in a snapshot and as events; consumers
+/// dedupe by (revision, run_seq) (SPEC §5.3 allows this interpretation).
 pub enum SubscriptionItem {
     Snapshot(Box<SessionSnapshot>),
     Event(EventEnvelope<RealtimeEvent>),
@@ -114,22 +116,44 @@ pub enum SubscriptionItem {
 }
 
 pub struct SessionSubscription {
+    store: Arc<dyn SessionStore>,
+    session_id: SessionId,
     receiver: broadcast::Receiver<EventEnvelope<RealtimeEvent>>,
+    pending_snapshot: Option<Box<SessionSnapshot>>,
+    resynced: bool,
 }
 
 impl SessionSubscription {
-    /// Minimal stream for batch B: yields broadcast events only. Batch C adds
-    /// the atomic first Snapshot and lag -> ResyncRequired handling.
     pub async fn next(&mut self) -> Option<SubscriptionItem> {
+        if let Some(snapshot) = self.pending_snapshot.take() {
+            return Some(SubscriptionItem::Snapshot(snapshot));
+        }
+        if self.resynced {
+            self.resynced = false;
+            let snapshot =
+                run::build_snapshot(self.store.as_ref(), &self.session_id, None, None, None)
+                    .await
+                    .ok()?;
+            return Some(SubscriptionItem::Snapshot(Box::new(snapshot)));
+        }
         match self.receiver.recv().await {
             Ok(envelope) => Some(SubscriptionItem::Event(envelope)),
             Err(broadcast::error::RecvError::Lagged(_)) => {
-                // Without a snapshot refetch path yet, treat lag as end-of-stream.
-                None
+                self.resynced = true;
+                Some(SubscriptionItem::ResyncRequired)
             }
             Err(broadcast::error::RecvError::Closed) => None,
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UpdateSessionRequest {
+    pub command_id: Option<String>,
+    pub session_id: SessionId,
+    pub default_model: Option<ModelId>,
+    pub reasoning: Option<ReasoningLevel>,
+    pub metadata: Option<serde_json::Value>,
 }
 
 impl AgentRuntime {
@@ -208,12 +232,43 @@ impl AgentRuntime {
         .await
     }
 
+    /// Watches a session. Spawns (or reuses) the session actor, so if another
+    /// process holds the writer lease this returns `SessionBusy` — v0.1
+    /// targets single-process desktop use, where multi-process watching can
+    /// read the store directly instead of via a live feed.
     pub async fn watch_session(
         &self,
-        _session_id: &SessionId,
+        session_id: &SessionId,
     ) -> Result<SessionSubscription, KaynineError> {
-        // Subscriptions (atomic snapshot-first registration) arrive in batch C.
-        Err(KaynineError::Internal)
+        // Register the receiver BEFORE requesting the snapshot so no event
+        // between the two is missed (duplicates in the other direction are
+        // possible; consumers dedupe by revision/run_seq).
+        let receiver = self
+            .with_actor(session_id, |reply| ActorCommand::Subscribe { reply })
+            .await?;
+        let snapshot = self
+            .with_actor(session_id, |reply| ActorCommand::Snapshot { reply })
+            .await?;
+        Ok(SessionSubscription {
+            store: self.store.clone(),
+            session_id: session_id.clone(),
+            receiver,
+            pending_snapshot: Some(Box::new(snapshot)),
+            resynced: false,
+        })
+    }
+
+    pub async fn update_session(
+        &self,
+        request: UpdateSessionRequest,
+    ) -> Result<SessionRecord, KaynineError> {
+        self.check_shutting_down()?;
+        let session_id = request.session_id.clone();
+        self.with_actor(&session_id, move |reply| ActorCommand::UpdateSession {
+            request: request.clone(),
+            reply,
+        })
+        .await
     }
 
     pub async fn release_session(
@@ -246,11 +301,35 @@ impl AgentRuntime {
         }
     }
 
-    pub async fn shutdown(&self, _grace: Duration) -> Result<ShutdownReport, KaynineError> {
-        // Full shutdown (cancel active runs, wait grace, release leases)
-        // arrives in batch C. For now stop accepting new commands.
+    pub async fn shutdown(&self, grace: Duration) -> Result<ShutdownReport, KaynineError> {
         self.shutting_down.store(true, Ordering::SeqCst);
-        Ok(ShutdownReport::default())
+        let handles: Vec<(SessionId, ActorHandle)> = {
+            let actors = self.actors.lock().expect("actor registry mutex poisoned");
+            actors
+                .iter()
+                .map(|(id, h)| (id.clone(), h.clone()))
+                .collect()
+        };
+        let mut report = ShutdownReport::default();
+        for (session_id, handle) in handles {
+            let (tx, rx) = oneshot::channel();
+            if handle
+                .tx
+                .send(ActorCommand::Shutdown { grace, reply: tx })
+                .await
+                .is_err()
+            {
+                self.remove_actor(&session_id, &handle);
+                continue;
+            }
+            if let Ok(Ok((cancelled, interrupted))) = rx.await {
+                report.cancelled_runs.extend(cancelled);
+                report.interrupted_runs.extend(interrupted);
+                report.released_sessions += 1;
+            }
+            self.remove_actor(&session_id, &handle);
+        }
+        Ok(report)
     }
 
     fn check_shutting_down(&self) -> Result<(), KaynineError> {
