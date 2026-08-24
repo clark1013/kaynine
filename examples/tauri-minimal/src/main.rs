@@ -144,8 +144,15 @@ async fn start_run(handle: AppHandle, app: tauri::State<'_, App>, input: String)
         compaction: None,
         compaction_selector: None,
     };
-    let accepted = app.runtime.start_run(request).await.map_err(e)?;
+    let accepted = match app.runtime.start_run(request).await {
+        Ok(accepted) => accepted,
+        Err(err) => {
+            println!("[kaynine] start_run failed: {err:?}");
+            return Err(e(err));
+        }
+    };
     let run_id = accepted.run_id.to_string();
+    println!("[kaynine] run {run_id} accepted, forwarding events");
 
     // Forward session events to the webview until the run reaches a terminal
     // state (v0.1 minimal: broadcast emitter, no per-window channel).
@@ -153,20 +160,23 @@ async fn start_run(handle: AppHandle, app: tauri::State<'_, App>, input: String)
         loop {
             match subscription.next().await {
                 Some(SubscriptionItem::Event(envelope)) => {
+                    println!("[kaynine] event: {:?}", envelope.payload);
                     let terminal = matches!(
                         envelope.payload,
                         RealtimeEvent::RunCompleted
                             | RealtimeEvent::RunFailed { .. }
                             | RealtimeEvent::RunCancelled
                     );
-                    let _ = handle.emit(
+                    if let Err(err) = handle.emit(
                         "run-event",
                         serde_json::json!({
                             "session_id": envelope.session_id,
                             "run_id": envelope.run_id,
                             "event": envelope.payload,
                         }),
-                    );
+                    ) {
+                        println!("[kaynine] emit failed: {err}");
+                    }
                     if terminal {
                         return;
                     }

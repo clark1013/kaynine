@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "main window: core IPC, event listen/emit",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}
