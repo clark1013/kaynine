@@ -197,6 +197,59 @@ pub(crate) fn list_tool_calls(
         .collect()
 }
 
+type RunRow = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    i64,
+);
+
+pub(crate) fn get_run(
+    conn: &Connection,
+    run_id: &kaynine_core::ids::RunId,
+) -> Result<Option<kaynine_core::store::RunRecord>, KaynineError> {
+    let row: Option<RunRow> = conn
+        .query_row(
+            "SELECT run_id, session_id, branch_id, state, model, reasoning, failure, started_at_unix \
+             FROM runs WHERE run_id = ?1",
+            [&run_id.0],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(store_err)?;
+    let Some((run, session, branch, state, model, reasoning, failure, started_at)) = row else {
+        return Ok(None);
+    };
+    Ok(Some(kaynine_core::store::RunRecord {
+        run_id: kaynine_core::ids::RunId(run),
+        session_id: SessionId(session),
+        branch_id: kaynine_core::ids::BranchId(branch),
+        state: state_from_str(&state)?,
+        model: kaynine_core::ids::ModelId(model),
+        reasoning: serde_json::from_str(&reasoning).map_err(|e| internal(e.to_string()))?,
+        failure: match failure {
+            Some(text) => Some(serde_json::from_str(&text).map_err(|e| internal(e.to_string()))?),
+            None => None,
+        },
+        started_at_unix: started_at,
+    }))
+}
+
 pub(crate) fn list_steers(
     conn: &Connection,
     session_id: &SessionId,

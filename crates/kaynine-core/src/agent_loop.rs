@@ -1,7 +1,7 @@
 use crate::assembler::{Assembled, AssemblyError, ResponseAssembler};
 use crate::budget::{evaluate, BudgetPolicy, BudgetVerdict};
 use crate::chain::project_and_validate;
-use crate::error::{ProviderError, RunFailureReason};
+use crate::error::{ProviderError, RunFailureReason, ToolError};
 use crate::event::{EventEnvelope, RealtimeEvent};
 use crate::ids::{BranchId, ModelId, RunId, SessionId, ToolCallId, TurnId};
 use crate::message::{ContentBlock, FinishReason, Message, ToolResultPayload};
@@ -11,11 +11,45 @@ use crate::provider::{
     TokenCounter,
 };
 use crate::tool::{Tool, ToolContext, ToolExecutionContext, ToolProgress, ToolSpec};
+use async_trait::async_trait;
 use futures::StreamExt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+
+#[async_trait]
+pub trait RunHooks: Send + Sync {
+    async fn on_turn_started(&self, _turn: u32) -> Result<(), RunFailureReason> {
+        Ok(())
+    }
+    async fn on_assistant_message(&self, _message: &Message) -> Result<(), RunFailureReason> {
+        Ok(())
+    }
+    async fn on_tool_calls_planned(
+        &self,
+        _calls: &[(ToolCallId, String, serde_json::Value)],
+    ) -> Result<(), RunFailureReason> {
+        Ok(())
+    }
+    async fn on_tool_results(
+        &self,
+        _results: &[ToolResultPayload],
+    ) -> Result<(), RunFailureReason> {
+        Ok(())
+    }
+    async fn on_turn_completed(
+        &self,
+        _turn: u32,
+        _finish_reason: FinishReason,
+    ) -> Result<(), RunFailureReason> {
+        Ok(())
+    }
+}
+
+pub struct NoopHooks;
+
+impl RunHooks for NoopHooks {}
 
 pub struct LoopParams {
     pub session_id: SessionId,
@@ -36,6 +70,8 @@ pub struct LoopParams {
     pub events: mpsc::Sender<EventEnvelope<RealtimeEvent>>,
     pub cancel: CancellationToken,
     pub max_turns: Option<u32>,
+    pub hooks: Arc<dyn RunHooks>,
+    pub cancel_grace: std::time::Duration,
 }
 
 #[derive(Debug)]
@@ -156,6 +192,13 @@ async fn drive_turns(
             };
         }
 
+        if let Err(reason) = params.hooks.on_turn_started(turn).await {
+            return LoopOutcome::Failed {
+                reason,
+                messages: std::mem::take(produced),
+            };
+        }
+
         emit(params, seq, RealtimeEvent::TurnStarted { turn }).await;
 
         let stream = match params
@@ -240,11 +283,32 @@ async fn drive_turns(
             }
         };
 
+        if let Err(reason) = params.hooks.on_assistant_message(&assistant).await {
+            return LoopOutcome::Failed {
+                reason,
+                messages: std::mem::take(produced),
+            };
+        }
+
         produced.push(assistant);
+
+        if let Err(reason) = params.hooks.on_turn_completed(turn, finish_reason).await {
+            return LoopOutcome::Failed {
+                reason,
+                messages: std::mem::take(produced),
+            };
+        }
         emit(params, seq, RealtimeEvent::TurnCompleted { finish_reason }).await;
 
         if calls.is_empty() {
             return LoopOutcome::Completed {
+                messages: std::mem::take(produced),
+            };
+        }
+
+        if let Err(reason) = params.hooks.on_tool_calls_planned(&calls).await {
+            return LoopOutcome::Failed {
+                reason,
                 messages: std::mem::take(produced),
             };
         }
@@ -262,6 +326,13 @@ async fn drive_turns(
             }
             let result = execute_tool(params, seq, &turn_id, call_id, &name, arguments).await;
             results.push(result);
+        }
+
+        if let Err(reason) = params.hooks.on_tool_results(&results).await {
+            return LoopOutcome::Failed {
+                reason,
+                messages: std::mem::take(produced),
+            };
         }
 
         chain.push(ModelMessage::Assistant {
@@ -414,8 +485,24 @@ async fn execute_tool(
         }
     });
 
-    let result = join.await;
-    let _ = drainer.await;
+    let mut join = std::pin::pin!(join);
+    let result = tokio::select! {
+        biased;
+        _ = params.cancel.cancelled() => {
+            match tokio::time::timeout(params.cancel_grace, &mut join).await {
+                Ok(result) => result,
+                Err(_elapsed) => Ok(Err(ToolError::Execution(
+                    "工具可能已经执行,但未记录到结果,不得假定可以安全重试".into(),
+                ))),
+            }
+        }
+        result = &mut join => result,
+    };
+    // Bounded grace for progress flush: an uncooperative tool task holds the
+    // progress sender, so the channel may never close and the drainer would
+    // otherwise hang forever. At worst the drainer task leaks until the
+    // process exits.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), drainer).await;
     match result {
         Ok(Ok(output)) => ToolResultPayload {
             call_id,

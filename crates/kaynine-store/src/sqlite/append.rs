@@ -376,7 +376,7 @@ pub(crate) fn apply_event(
         AuthoritativeEvent::RunStarted { run } => {
             tx.execute(
                 "INSERT INTO runs (run_id, session_id, branch_id, state, model, reasoning, failure, started_at_unix) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, CASE WHEN ?8 = 0 THEN (SELECT unixepoch()) ELSE ?8 END)",
                 rusqlite::params![
                     run.run_id.0,
                     run.session_id.0,
@@ -516,6 +516,15 @@ pub(crate) fn apply_event(
             tx.execute(
                 "UPDATE sessions SET default_model = ?1, updated_at_unix = (SELECT unixepoch()) WHERE session_id = ?2",
                 rusqlite::params![model.0, session_id.0],
+            )
+            .map_err(store_err)?;
+            Ok(())
+        }
+        AuthoritativeEvent::SessionMetadataUpdated { metadata } => {
+            let encoded = serde_json::to_string(metadata).map_err(|e| internal(e.to_string()))?;
+            tx.execute(
+                "UPDATE sessions SET metadata = ?1, updated_at_unix = (SELECT unixepoch()) WHERE session_id = ?2",
+                rusqlite::params![encoded, session_id.0],
             )
             .map_err(store_err)?;
             Ok(())

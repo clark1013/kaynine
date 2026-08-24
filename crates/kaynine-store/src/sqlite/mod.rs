@@ -145,6 +145,15 @@ impl SessionStore for SqliteStore {
         .await
     }
 
+    async fn get_run(
+        &self,
+        run_id: &RunId,
+    ) -> Result<Option<kaynine_core::store::RunRecord>, KaynineError> {
+        let inner = self.inner.clone();
+        let run_id = run_id.clone();
+        run_blocking(inner, move |conn| connection::get_run(conn, &run_id)).await
+    }
+
     async fn list_steers(&self, session_id: &SessionId) -> Result<Vec<SteerRecord>, KaynineError> {
         let inner = self.inner.clone();
         let session_id = session_id.clone();

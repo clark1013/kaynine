@@ -157,6 +157,9 @@ pub enum AuthoritativeEvent {
         model: ModelId,
         reasoning: ReasoningLevel,
     },
+    SessionMetadataUpdated {
+        metadata: serde_json::Value,
+    },
     BranchForked {
         new_branch: BranchRecord,
         from_branch_id: BranchId,
@@ -269,6 +272,7 @@ pub trait SessionStore: Send + Sync {
     ) -> Result<Vec<BranchRecord>, KaynineError>;
     async fn load_chain(&self, head_entry_id: &EntryId) -> Result<Vec<EntryRecord>, KaynineError>;
     async fn list_tool_calls(&self, run_id: &RunId) -> Result<Vec<ToolCallRecord>, KaynineError>;
+    async fn get_run(&self, run_id: &RunId) -> Result<Option<RunRecord>, KaynineError>;
     async fn list_steers(&self, session_id: &SessionId) -> Result<Vec<SteerRecord>, KaynineError>;
     async fn append_events(
         &self,
@@ -314,7 +318,6 @@ pub trait SessionStore: Send + Sync {
 mod tests {
     use super::*;
     use serde_json::json;
-
     fn entry_record() -> EntryRecord {
         EntryRecord {
             entry_id: EntryId::from("entry-1"),
@@ -448,6 +451,9 @@ mod tests {
                 model: ModelId::from("model-2"),
                 reasoning: ReasoningLevel::High,
             },
+            AuthoritativeEvent::SessionMetadataUpdated {
+                metadata: json!({"k": "v"}),
+            },
             AuthoritativeEvent::BranchForked {
                 new_branch: branch_record(),
                 from_branch_id: BranchId::from("branch-1"),
@@ -465,7 +471,7 @@ mod tests {
         for event in &events {
             assert_eq!(&roundtrip(event), event);
         }
-        assert_eq!(events.len(), 16);
+        assert_eq!(events.len(), 17);
     }
 
     #[test]
