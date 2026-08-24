@@ -157,13 +157,13 @@ pub(crate) fn load_blob(conn: &Connection, sha256: &str) -> Result<Option<Vec<u8
     .map_err(store_err)
 }
 
-enum LeaseCheck {
+pub(crate) enum LeaseCheck {
     Ok,
     NotHolder,
     Expired,
 }
 
-fn check_lease(
+pub(crate) fn check_lease(
     tx: &rusqlite::Transaction<'_>,
     session_id: &SessionId,
     owner: &LeaseOwner,
@@ -234,7 +234,7 @@ fn insert_branch_row(
     Ok(())
 }
 
-fn apply_event(
+pub(crate) fn apply_event(
     tx: &rusqlite::Transaction<'_>,
     session_id: &SessionId,
     event: &AuthoritativeEvent,

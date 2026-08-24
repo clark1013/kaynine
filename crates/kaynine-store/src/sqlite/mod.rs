@@ -1,5 +1,6 @@
 mod append;
 mod connection;
+mod recovery;
 mod schema;
 
 #[cfg(test)]
@@ -241,11 +242,15 @@ impl SessionStore for SqliteStore {
 
     async fn recover_session(
         &self,
-        _session_id: &SessionId,
-        _owner: &LeaseOwner,
+        session_id: &SessionId,
+        owner: &LeaseOwner,
     ) -> Result<RecoveryReport, KaynineError> {
-        Err(KaynineError::Store(StoreError::Internal(
-            "recovery transaction not implemented yet".to_string(),
-        )))
+        let inner = self.inner.clone();
+        let session_id = session_id.clone();
+        let owner = owner.clone();
+        run_blocking(inner, move |conn| {
+            recovery::recover_session(conn, &session_id, &owner)
+        })
+        .await
     }
 }

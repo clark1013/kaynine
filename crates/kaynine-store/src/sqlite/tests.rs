@@ -306,7 +306,10 @@ async fn atomicity_on_invalid_reference() {
 #[tokio::test]
 async fn first_acquire_returns_generation_one() {
     let (store, path) = fresh_store().await;
-    store.create_session(create_request()).await.expect("create");
+    store
+        .create_session(create_request())
+        .await
+        .expect("create");
     let lease = store
         .acquire_lease(&session_id(), "owner-a", 60)
         .await
@@ -324,7 +327,10 @@ async fn first_acquire_returns_generation_one() {
 #[tokio::test]
 async fn second_owner_acquire_while_held_returns_session_busy() {
     let (store, path) = fresh_store().await;
-    store.create_session(create_request()).await.expect("create");
+    store
+        .create_session(create_request())
+        .await
+        .expect("create");
     store
         .acquire_lease(&session_id(), "owner-a", 60)
         .await
@@ -337,7 +343,10 @@ async fn second_owner_acquire_while_held_returns_session_busy() {
 #[tokio::test]
 async fn takeover_after_expiry_increments_generation() {
     let (store, path) = fresh_store().await;
-    store.create_session(create_request()).await.expect("create");
+    store
+        .create_session(create_request())
+        .await
+        .expect("create");
     let original = store
         .acquire_lease(&session_id(), "owner-a", 60)
         .await
@@ -365,17 +374,18 @@ async fn takeover_after_expiry_increments_generation() {
 #[tokio::test]
 async fn renew_extends_and_release_allows_reacquire() {
     let (store, path) = fresh_store().await;
-    store.create_session(create_request()).await.expect("create");
+    store
+        .create_session(create_request())
+        .await
+        .expect("create");
     let lease = store
         .acquire_lease(&session_id(), "owner-a", 60)
         .await
         .expect("acquire");
-    assert!(
-        store
-            .renew_lease(&session_id(), &lease, 60)
-            .await
-            .expect("renew")
-    );
+    assert!(store
+        .renew_lease(&session_id(), &lease, 60)
+        .await
+        .expect("renew"));
     store
         .release_lease(&session_id(), &lease)
         .await
@@ -394,6 +404,290 @@ async fn renew_extends_and_release_allows_reacquire() {
         }
     );
     cleanup(&path);
+}
+
+// ---------- Task 6: recovery transaction ----------
+
+fn tool_call_with(call_id: &str) -> ToolCallRecord {
+    ToolCallRecord {
+        call_id: ToolCallId::from(call_id),
+        run_id: RunId::from("run-1"),
+        turn: 1,
+        name: "bash".to_string(),
+        arguments: serde_json::json!({}),
+        state: ToolCallState::Planned,
+    }
+}
+
+fn assistant_with_call(id: &str, call_id: &str, parent: Option<&str>) -> EntryRecord {
+    EntryRecord {
+        entry_id: EntryId::from(id),
+        parent_entry_id: parent.map(EntryId::from),
+        message: Message::Assistant {
+            blocks: vec![kaynine_core::message::ContentBlock::ToolCall {
+                id: ToolCallId::from(call_id),
+                name: "bash".to_string(),
+                arguments: serde_json::json!({}),
+            }],
+            finish_reason: kaynine_core::message::FinishReason::Stop,
+            truncated: false,
+        },
+    }
+}
+
+fn queued_steer(steer_id: &str) -> SteerRecord {
+    SteerRecord {
+        steer_id: steer_id.to_string(),
+        session_id: session_id(),
+        content: "redirect".to_string(),
+        state: SteerState::Queued,
+        received_at_unix: 5,
+    }
+}
+
+/// Crash scene: running run with two planned tool calls (call-2 flipped to
+/// Executing to simulate an in-flight tool), a waiting approval on call-3
+/// (which is also a planned tool call), and one queued steer.
+async fn crash_scene_store() -> (TempStore, u64) {
+    let store = new_session_with_lease().await;
+    store
+        .append_events(
+            &session_id(),
+            0,
+            &owner(),
+            vec![AuthoritativeEvent::UserMessageAccepted {
+                entry: user_entry("e0", None),
+            }],
+            vec![],
+        )
+        .await
+        .expect("append user message");
+    store
+        .append_events(
+            &session_id(),
+            1,
+            &owner(),
+            vec![
+                AuthoritativeEvent::RunStarted {
+                    run: run_record(RunState::Running),
+                },
+                AuthoritativeEvent::ToolCallPlanned {
+                    call: tool_call_with("call-1"),
+                },
+                AuthoritativeEvent::ToolCallPlanned {
+                    call: tool_call_with("call-2"),
+                },
+                AuthoritativeEvent::ToolCallPlanned {
+                    call: tool_call_with("call-3"),
+                },
+                AuthoritativeEvent::ApprovalRequested {
+                    call_id: ToolCallId::from("call-3"),
+                    deadline_unix: 4_102_444_800,
+                },
+                AuthoritativeEvent::SteerQueued {
+                    steer: queued_steer("steer-1"),
+                },
+            ],
+            vec![],
+        )
+        .await
+        .expect("append crash scene");
+    // No event sets a call to Executing (the runtime would do it right before
+    // dispatching); flip the projection directly to simulate mid-execution.
+    store.raw_exec("UPDATE tool_calls SET state = 'Executing' WHERE call_id = 'call-2'");
+    let current = store
+        .get_session(&session_id())
+        .await
+        .expect("session")
+        .unwrap()
+        .current_revision;
+    (store, current)
+}
+
+#[tokio::test]
+async fn recovery_interrupts_running_run_and_closes_tool_calls() {
+    let (store, current) = crash_scene_store().await;
+    let report = store
+        .recover_session(&session_id(), &owner())
+        .await
+        .expect("recover");
+    assert_eq!(report.session_id, session_id());
+    assert_eq!(report.interrupted_runs, vec![RunId::from("run-1")]);
+    assert_eq!(report.cancelled_calls, vec![ToolCallId::from("call-1")]);
+    assert_eq!(report.in_doubt_calls, vec![ToolCallId::from("call-2")]);
+    assert_eq!(report.expired_approvals, vec![ToolCallId::from("call-3")]);
+    // Approval call-3 gets exactly one result (from approval expiry), plus the
+    // cancelled and in-doubt calls: three synthesized results in call order.
+    assert_eq!(
+        report.synthesized_results,
+        vec![
+            ToolCallId::from("call-1"),
+            ToolCallId::from("call-2"),
+            ToolCallId::from("call-3"),
+        ]
+    );
+    assert_eq!(report.unapplied_steers, vec!["steer-1".to_string()]);
+    assert_eq!(report.new_revision, current + 4);
+
+    assert_eq!(
+        store.raw_string("SELECT state FROM runs WHERE run_id = 'run-1'"),
+        "Interrupted"
+    );
+    assert_eq!(
+        store.raw_string("SELECT state FROM tool_calls WHERE call_id = 'call-1'"),
+        "CancelledBySystem"
+    );
+    assert_eq!(
+        store.raw_string("SELECT state FROM tool_calls WHERE call_id = 'call-2'"),
+        "InDoubt"
+    );
+    assert_eq!(
+        store.raw_string("SELECT state FROM approval_records WHERE call_id = 'call-3'"),
+        "expired"
+    );
+    assert_eq!(
+        store.raw_string("SELECT state FROM queued_inputs WHERE steer_id = 'steer-1'"),
+        "\"Unapplied\""
+    );
+
+    // Synthesized entries exist, are chained onto the branch, and moved the
+    // head (e0 -> r1 -> r2 -> r3).
+    let branches = store.list_branches(&session_id()).await.expect("branches");
+    let head = branches[0].head_entry_id.clone().expect("head");
+    let chain = store.load_chain(&head).await.expect("chain");
+    assert_eq!(chain.len(), 4);
+    assert_eq!(chain[0].entry_id, EntryId::from("e0"));
+    for entry in &chain[1..] {
+        assert!(matches!(entry.message, Message::ToolResult { .. }));
+    }
+    let session = store
+        .get_session(&session_id())
+        .await
+        .expect("session")
+        .unwrap();
+    assert_eq!(session.current_revision, report.new_revision);
+}
+
+#[tokio::test]
+async fn recovery_is_idempotent() {
+    let (store, _) = crash_scene_store().await;
+    let first = store
+        .recover_session(&session_id(), &owner())
+        .await
+        .expect("first recover");
+    let entries_before = store.raw_scalar("SELECT COUNT(*) FROM entries");
+    let events_before = store.raw_scalar("SELECT COUNT(*) FROM session_events");
+
+    let second = store
+        .recover_session(&session_id(), &owner())
+        .await
+        .expect("second recover");
+    assert_eq!(second.new_revision, first.new_revision);
+    assert!(second.interrupted_runs.is_empty());
+    assert!(second.expired_approvals.is_empty());
+    assert!(second.in_doubt_calls.is_empty());
+    assert!(second.cancelled_calls.is_empty());
+    assert!(second.synthesized_results.is_empty());
+    assert!(second.unapplied_steers.is_empty());
+    assert_eq!(
+        store.raw_scalar("SELECT COUNT(*) FROM entries"),
+        entries_before
+    );
+    assert_eq!(
+        store.raw_scalar("SELECT COUNT(*) FROM session_events"),
+        events_before
+    );
+}
+
+#[tokio::test]
+async fn recovery_without_lease_holder_fails() {
+    let (store, _) = crash_scene_store().await;
+    let wrong = LeaseOwner {
+        owner_id: "owner-b".to_string(),
+        generation: 1,
+    };
+    let result = store.recover_session(&session_id(), &wrong).await;
+    assert_eq!(result.unwrap_err(), KaynineError::SessionBusy);
+
+    let missing = store
+        .recover_session(&SessionId::from("missing"), &owner())
+        .await;
+    assert_eq!(missing.unwrap_err(), KaynineError::SessionNotFound);
+}
+
+#[tokio::test]
+async fn recovery_on_clean_session_is_noop() {
+    let store = new_session_with_lease().await;
+    store
+        .append_events(
+            &session_id(),
+            0,
+            &owner(),
+            vec![AuthoritativeEvent::UserMessageAccepted {
+                entry: user_entry("e1", None),
+            }],
+            vec![],
+        )
+        .await
+        .expect("append");
+    let report = store
+        .recover_session(&session_id(), &owner())
+        .await
+        .expect("recover");
+    assert_eq!(report.new_revision, 1);
+    assert!(report.interrupted_runs.is_empty());
+    assert!(report.expired_approvals.is_empty());
+    assert!(report.in_doubt_calls.is_empty());
+    assert!(report.cancelled_calls.is_empty());
+    assert!(report.synthesized_results.is_empty());
+    assert!(report.unapplied_steers.is_empty());
+}
+
+#[tokio::test]
+async fn recovery_closes_dangling_tool_call_in_chain() {
+    let store = new_session_with_lease().await;
+    store
+        .append_events(
+            &session_id(),
+            0,
+            &owner(),
+            vec![
+                AuthoritativeEvent::UserMessageAccepted {
+                    entry: user_entry("e0", None),
+                },
+                AuthoritativeEvent::AssistantMessagePersisted {
+                    entry: assistant_with_call("a1", "call-1", Some("e0")),
+                },
+                AuthoritativeEvent::RunStarted {
+                    run: run_record(RunState::Running),
+                },
+                AuthoritativeEvent::ToolCallPlanned {
+                    call: tool_call_with("call-1"),
+                },
+            ],
+            vec![],
+        )
+        .await
+        .expect("append");
+    store.raw_exec("UPDATE tool_calls SET state = 'Executing' WHERE call_id = 'call-1'");
+
+    // Before recovery the chain is dangling: the assistant issued a tool call
+    // that never got a result.
+    let chain = store.load_chain(&EntryId::from("a1")).await.expect("chain");
+    let messages: Vec<Message> = chain.iter().map(|e| e.message.clone()).collect();
+    assert!(kaynine_core::chain::project_and_validate(&messages).is_err());
+
+    let report = store
+        .recover_session(&session_id(), &owner())
+        .await
+        .expect("recover");
+    assert_eq!(report.in_doubt_calls, vec![ToolCallId::from("call-1")]);
+
+    let branches = store.list_branches(&session_id()).await.expect("branches");
+    let head = branches[0].head_entry_id.clone().expect("head");
+    let chain = store.load_chain(&head).await.expect("chain");
+    let messages: Vec<Message> = chain.iter().map(|e| e.message.clone()).collect();
+    assert!(kaynine_core::chain::project_and_validate(&messages).is_ok());
 }
 
 // ---------- Task 4: command idempotency, blobs, fork ----------
