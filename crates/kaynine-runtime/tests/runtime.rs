@@ -537,6 +537,104 @@ async fn release_and_reacquire() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn uncooperative_tool_run_terminates_within_grace() {
+    let (runtime, store, sid, _db) = setup().await;
+    let provider = Arc::new(FakeProvider::new(caps()));
+    provider.push_events(tool_call_events(&[("call-1", "stuck", "{}")]));
+    // The tool ignores cancellation and never returns; the loop must still
+    // terminate within cancel_grace (30s) and commit an in-doubt result.
+    let stuck = ScriptedTool::with_behavior("stuck", |_call, _ctx| {
+        Box::pin(async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+    });
+
+    let accepted = runtime
+        .start_run(start_request(provider, vec![Arc::new(stuck)]))
+        .await
+        .expect("start_run accepted");
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(40),
+        runtime.cancel(CancelRequest {
+            command_id: format!("cmd-{}", uuid::Uuid::new_v4()),
+            session_id: sid.clone(),
+            run_id: accepted.run_id.clone(),
+        }),
+    )
+    .await
+    .expect("cancel reply within 40s (grace + slack)")
+    .expect("cancel");
+    assert!(matches!(outcome, CancelOutcome::Cancelled { .. }));
+
+    // The run must be fully settled once cancel replies.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let snapshot = loop {
+        let snapshot = runtime.get_snapshot(&sid).await.expect("snapshot");
+        if snapshot.active_run.is_none() {
+            break snapshot;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "active run never cleared after cancel"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+
+    let run = store
+        .get_run(&accepted.run_id)
+        .await
+        .unwrap()
+        .expect("run row");
+    assert_eq!(run.state, RunState::Cancelled);
+
+    let chain = &snapshot.chains[&main_branch_id()];
+    let synthesized = chain
+        .iter()
+        .find_map(|entry| match &entry.message {
+            Message::ToolResult { results } => Some(results.clone()),
+            _ => None,
+        })
+        .expect("in-doubt tool result persisted");
+    assert!(synthesized[0].is_error);
+    assert!(
+        synthesized[0].text.contains("不得假定"),
+        "result must be the in-doubt synthesis, got: {}",
+        synthesized[0].text
+    );
+}
+
+#[tokio::test]
+async fn cancel_after_completion_reports_already_terminal() {
+    let (runtime, _store, sid, _db) = setup().await;
+    let provider = Arc::new(FakeProvider::new(caps()));
+    provider.push_events(text_events("done"));
+    let accepted = runtime
+        .start_run(start_request(provider, vec![]))
+        .await
+        .unwrap();
+    wait_until_idle(&runtime, &sid, 6).await;
+
+    let outcome = runtime
+        .cancel(CancelRequest {
+            command_id: format!("cmd-{}", uuid::Uuid::new_v4()),
+            session_id: sid.clone(),
+            run_id: accepted.run_id.clone(),
+        })
+        .await
+        .expect("cancel after completion");
+    assert_eq!(
+        outcome,
+        CancelOutcome::AlreadyTerminal {
+            state: RunState::Completed
+        }
+    );
+}
+
 #[tokio::test]
 async fn shutdown_cancels_active_and_releases() {
     let (runtime, store, sid, _db) = setup().await;

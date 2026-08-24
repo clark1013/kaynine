@@ -70,6 +70,10 @@ pub(crate) struct ActiveRun {
     pub(crate) model: ModelId,
     pub(crate) cancel: CancellationToken,
     pub(crate) join: JoinHandle<()>,
+    /// Mirrors the loop's `cancel_grace`: once cancelled, the run task is
+    /// guaranteed to append its terminal within this bound (+ epsilon), so
+    /// the cancel handler can wait it out instead of detaching.
+    pub(crate) cancel_grace: Duration,
 }
 
 pub(crate) struct ActorState {

@@ -31,7 +31,18 @@ use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex as AsyncMutex};
 use tokio_util::sync::CancellationToken;
 
-const CANCEL_WAIT: Duration = Duration::from_secs(5);
+/// Grace the agent loop gives an executing tool after cancellation before it
+/// synthesizes an in-doubt result. Shared between `LoopParams` and the
+/// `ActiveRun` entry so the cancel handler knows exactly how long the run
+/// task can take to append its terminal.
+const CANCEL_GRACE: Duration = Duration::from_secs(30);
+/// Extra slack on top of `CANCEL_GRACE` for terminal append + join after the
+/// loop itself has returned.
+const CANCEL_SLACK: Duration = Duration::from_secs(5);
+/// How long the cancel handler polls the store for the committed terminal
+/// after the run task joins (covers the append-vs-read visibility race).
+const TERMINAL_POLL: Duration = Duration::from_secs(1);
+const TERMINAL_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 pub(crate) async fn build_snapshot(
     store: &dyn SessionStore,
@@ -227,6 +238,7 @@ async fn start_run(
         model,
         cancel,
         join,
+        cancel_grace: CANCEL_GRACE,
     });
     Ok(accepted)
 }
@@ -261,25 +273,80 @@ async fn cancel_run(
         CommandOutcome::Conflict => return Err(KaynineError::IdempotencyConflict),
     }
 
-    let outcome = if let Some(active) = state
+    // Some(true): run was active and joined within grace.
+    // Some(false): run was active but outlived grace + slack — impossible by
+    // construction; fail loudly below without clearing active (no detached
+    // concurrent writer). None: no live run with that id.
+    let stopped = match state
         .active
         .as_mut()
         .filter(|a| a.run_id == request.run_id && !a.join.is_finished())
     {
-        active.cancel.cancel();
-        let _ = tokio::time::timeout(CANCEL_WAIT, &mut active.join).await;
-        state.active = None;
-        CancelOutcome::Cancelled {
-            revision: *state.revision.lock().await,
+        Some(active) => {
+            active.cancel.cancel();
+            // Invariant: after cancellation the loop terminates within
+            // cancel_grace + epsilon (stream select cancels immediately, an
+            // executing tool is bounded by cancel_grace, remaining calls are
+            // synthesized), so grace + slack always suffices.
+            match tokio::time::timeout(active.cancel_grace + CANCEL_SLACK, &mut active.join).await {
+                Ok(_) => Some(true),
+                Err(_) => Some(false),
+            }
         }
-    } else {
-        state.active = None;
-        let run = state
-            .store
-            .get_run(&request.run_id)
-            .await?
-            .ok_or(KaynineError::InvalidRequest)?;
-        CancelOutcome::AlreadyTerminal { state: run.state }
+        None => None,
+    };
+
+    let outcome = match stopped {
+        Some(false) => {
+            // Keep `active` set: the run task is still appending. Clearing it
+            // here would let a new run start and race the detached writer.
+            tracing::error!(
+                run_id = %request.run_id,
+                "run failed to stop within cancel grace; refusing to detach"
+            );
+            return Err(KaynineError::Internal);
+        }
+        None => {
+            state.active = None;
+            let run = state
+                .store
+                .get_run(&request.run_id)
+                .await?
+                .ok_or(KaynineError::InvalidRequest)?;
+            CancelOutcome::AlreadyTerminal { state: run.state }
+        }
+        Some(true) => {
+            state.active = None;
+            // The run task has joined; its terminal append is the last write.
+            // Poll briefly to cover the join-vs-store-visibility race.
+            let deadline = tokio::time::Instant::now() + TERMINAL_POLL;
+            let run_state = loop {
+                let run = state
+                    .store
+                    .get_run(&request.run_id)
+                    .await?
+                    .ok_or(KaynineError::InvalidRequest)?;
+                if run.state != RunState::Running || tokio::time::Instant::now() >= deadline {
+                    break run.state;
+                }
+                tokio::time::sleep(TERMINAL_POLL_INTERVAL).await;
+            };
+            match run_state {
+                RunState::Cancelled => CancelOutcome::Cancelled {
+                    revision: *state.revision.lock().await,
+                },
+                RunState::Running => {
+                    tracing::error!(
+                        run_id = %request.run_id,
+                        "run joined but no terminal committed after polling"
+                    );
+                    return Err(KaynineError::Internal);
+                }
+                // Completed/Failed/Interrupted: the run finished on its own
+                // before the cancel landed; report the committed truth.
+                committed => CancelOutcome::AlreadyTerminal { state: committed },
+            }
+        }
     };
     if let Err(error) = state
         .store
@@ -533,7 +600,7 @@ fn spawn_run_task(
             cancel: cancel.clone(),
             max_turns: request.max_turns,
             hooks: hooks.clone(),
-            cancel_grace: Duration::from_secs(30),
+            cancel_grace: CANCEL_GRACE,
         };
 
         let loop_join = tokio::spawn(run_agent_loop(params));
