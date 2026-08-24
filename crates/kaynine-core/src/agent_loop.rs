@@ -4,7 +4,7 @@ use crate::chain::project_and_validate;
 use crate::error::{ProviderError, RunFailureReason};
 use crate::event::{EventEnvelope, RealtimeEvent};
 use crate::ids::{BranchId, ModelId, RunId, SessionId, ToolCallId, TurnId};
-use crate::message::{FinishReason, Message, ToolResultPayload};
+use crate::message::{ContentBlock, FinishReason, Message, ToolResultPayload};
 use crate::provider::{
     validate_request_capabilities, CredentialProvider, GenerationOptions, ModelCapabilities,
     ModelMessage, ModelProvider, ModelRequest, ProviderEvent, ProviderStream, ReasoningLevel,
@@ -51,6 +51,8 @@ pub async fn run_agent_loop(params: LoopParams) -> LoopOutcome {
     let seq = Arc::new(AtomicU64::new(0));
     let mut produced: Vec<Message> = Vec::new();
 
+    emit(&params, &seq, RealtimeEvent::RunStarted).await;
+
     let chain = match project_and_validate(&params.history) {
         Ok(chain) => chain,
         Err(error) => {
@@ -65,7 +67,6 @@ pub async fn run_agent_loop(params: LoopParams) -> LoopOutcome {
     };
 
     let specs: Vec<ToolSpec> = params.tools.iter().map(|t| t.spec()).collect();
-    emit(&params, &seq, RealtimeEvent::RunStarted).await;
 
     let outcome = drive_turns(&params, &seq, &specs, chain, &mut produced).await;
 
@@ -169,29 +170,40 @@ async fn drive_turns(
             }
         };
 
-        let assistant = match assembled {
+        let (assistant, finish_reason, calls, assistant_blocks) = match assembled {
             Assembled::Complete { blocks, finish_reason, .. } => {
-                Message::Assistant { blocks, finish_reason, truncated: false }
+                let calls = blocks
+                    .iter()
+                    .filter_map(|b| match b {
+                        ContentBlock::ToolCall { id, name, arguments } => {
+                            Some((id.clone(), name.clone(), arguments.clone()))
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                (
+                    Message::Assistant { blocks: blocks.clone(), finish_reason, truncated: false },
+                    finish_reason,
+                    calls,
+                    blocks,
+                )
             }
-            Assembled::Truncated { blocks, .. } => {
-                Message::Assistant { blocks, finish_reason: FinishReason::Length, truncated: true }
-            }
+            Assembled::Truncated { blocks, .. } => (
+                Message::Assistant {
+                    blocks: blocks.clone(),
+                    finish_reason: FinishReason::Length,
+                    truncated: true,
+                },
+                FinishReason::Length,
+                Vec::new(),
+                blocks,
+            ),
             Assembled::Invalid { error } => {
                 return LoopOutcome::Failed {
                     reason: RunFailureReason::Provider(ProviderError::Protocol(format!("{error:?}"))),
                     messages: std::mem::take(produced),
                 }
             }
-        };
-
-        let finish_reason = match &assistant {
-            Message::Assistant { finish_reason, .. } => *finish_reason,
-            _ => unreachable!(),
-        };
-        let calls = assistant.tool_calls();
-        let assistant_blocks = match &assistant {
-            Message::Assistant { blocks, .. } => blocks.clone(),
-            _ => unreachable!(),
         };
 
         produced.push(assistant);
@@ -216,9 +228,9 @@ async fn drive_turns(
             results.push(result);
         }
 
-        produced.push(Message::ToolResult { results: results.clone() });
         chain.push(ModelMessage::Assistant { blocks: assistant_blocks });
-        chain.push(ModelMessage::ToolResults { results });
+        chain.push(ModelMessage::ToolResults { results: results.clone() });
+        produced.push(Message::ToolResult { results });
 
         if params.cancel.is_cancelled() {
             return LoopOutcome::Cancelled { messages: std::mem::take(produced) };
@@ -240,6 +252,7 @@ async fn consume_stream(
     let mut assembler = ResponseAssembler::new();
     loop {
         let item = tokio::select! {
+            biased;
             _ = params.cancel.cancelled() => return StreamOutcome::Cancelled,
             item = stream.next() => item,
         };

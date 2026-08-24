@@ -453,6 +453,72 @@ async fn capability_mismatch_fails_before_any_request() {
 }
 
 #[tokio::test]
+async fn unknown_tool_yields_error_result_and_run_continues() {
+    let (outcome, provider, _events) = drive(
+        vec![
+            ScriptedResponse::Events(tool_call_events(&[("c1", "missing_tool", "{}")])),
+            ScriptedResponse::Events(text_events("已处理错误")),
+        ],
+        vec![],
+        vec![Message::User {
+            blocks: vec![ContentBlock::Text { text: "q".into() }],
+        }],
+    )
+    .await;
+    match &outcome {
+        LoopOutcome::Completed { messages } => {
+            let results = match &messages[1] {
+                Message::ToolResult { results } => results,
+                other => panic!("expected tool result message, got {other:?}"),
+            };
+            assert_eq!(results[0].call_id, ToolCallId::from("c1"));
+            assert!(results[0].is_error);
+            assert!(results[0].text.contains("unknown tool"));
+        }
+        other => panic!("expected completed, got {other:?}"),
+    }
+    assert_eq!(provider.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn max_turns_exhaustion_fails_as_internal() {
+    let provider = Arc::new(FakeProvider::new(caps()));
+    provider.push_events(tool_call_events(&[("c1", "echo", "{}")]));
+    provider.push_events(text_events("不应到达"));
+    let (events_tx, _events_rx) = mpsc::channel(1024);
+    let params = LoopParams {
+        session_id: SessionId::from("s1"),
+        branch_id: BranchId::from("b1"),
+        run_id: RunId::from("r1"),
+        provider: provider.clone(),
+        token_counter: Arc::new(FakeTokenCounter::fixed(1_000)),
+        credentials: Arc::new(FakeCredentialProvider::default()),
+        tools: vec![Arc::new(ScriptedTool::echo("echo"))],
+        model: ModelId::from("test-model"),
+        reasoning: ReasoningLevel::Off,
+        generation: GenerationOptions::default(),
+        capabilities: caps(),
+        system_prompt: String::new(),
+        history: vec![Message::User {
+            blocks: vec![ContentBlock::Text { text: "q".into() }],
+        }],
+        provider_options: serde_json::Value::Null,
+        budget: BudgetPolicy::default(),
+        events: events_tx,
+        cancel: CancellationToken::new(),
+        max_turns: Some(1),
+    };
+    let outcome = run_agent_loop(params).await;
+    match &outcome {
+        LoopOutcome::Failed { reason, .. } => {
+            assert!(matches!(reason, RunFailureReason::Internal))
+        }
+        other => panic!("expected failed, got {other:?}"),
+    }
+    assert_eq!(provider.requests().len(), 1);
+}
+
+#[tokio::test]
 async fn dangling_tool_call_in_history_fails_before_provider_call() {
     let provider = Arc::new(FakeProvider::new(caps()));
     provider.push_events(text_events("不应被调用"));
