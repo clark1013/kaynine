@@ -1,10 +1,14 @@
 use crate::assembler::{Assembled, AssemblyError, ResponseAssembler};
 use crate::budget::{evaluate, BudgetPolicy, BudgetVerdict};
 use crate::chain::project_and_validate;
+use crate::compaction::{
+    apply_summary, generate_summary, select_compaction_range, source_hash, CompactionConfig,
+    CompactionModelSelector, SummaryPayload,
+};
 use crate::error::{ProviderError, RunFailureReason, ToolError};
 use crate::event::{EventEnvelope, RealtimeEvent};
 use crate::ids::{BranchId, ModelId, RunId, SessionId, ToolCallId, TurnId};
-use crate::message::{ContentBlock, FinishReason, Message, ToolResultPayload};
+use crate::message::{ContentBlock, FinishReason, Message, ToolResultPayload, Usage};
 use crate::policy::{
     ApprovalDecision, ApprovalHandler, ApprovalRequest, Decision, Policy, PolicyRequest,
     SteerSource,
@@ -13,7 +17,7 @@ use crate::prompt::{PromptComposer, PromptContext};
 use crate::provider::{
     validate_request_capabilities, CredentialProvider, GenerationOptions, ModelCapabilities,
     ModelMessage, ModelProvider, ModelRequest, ProviderEvent, ProviderStream, ReasoningLevel,
-    TokenCounter,
+    TokenCounter, TokenMeasurement,
 };
 use crate::skill::SkillRegistry;
 use crate::tool::{
@@ -56,6 +60,15 @@ pub trait RunHooks: Send + Sync {
     async fn on_steer_applied(&self, _contents: &[String]) -> Result<(), RunFailureReason> {
         Ok(())
     }
+    /// A compaction checkpoint was produced (SPEC §10): the runtime persists
+    /// the SummaryRecord before the loop continues with the summarized
+    /// working context.
+    async fn on_summary_checkpoint(
+        &self,
+        _summary: &SummaryPayload,
+    ) -> Result<(), RunFailureReason> {
+        Ok(())
+    }
 }
 
 pub struct NoopHooks;
@@ -85,6 +98,11 @@ pub struct LoopParams {
     /// Agent definition id carried into PromptContext.
     pub definition_id: String,
     pub history: Vec<Message>,
+    /// Compaction thresholds (SPEC §10); None disables compaction entirely
+    /// (an Exceeded budget verdict fails the run directly).
+    pub compaction: Option<CompactionConfig>,
+    /// Names the model used for summary generation (default: current model).
+    pub compaction_selector: Arc<dyn CompactionModelSelector>,
     pub provider_options: serde_json::Value,
     pub budget: BudgetPolicy,
     pub events: mpsc::Sender<EventEnvelope<RealtimeEvent>>,
@@ -119,25 +137,22 @@ pub async fn run_agent_loop(params: LoopParams) -> LoopOutcome {
 
     emit(&params, &seq, RealtimeEvent::RunStarted).await;
 
-    let chain = match project_and_validate(&params.history) {
-        Ok(chain) => chain,
-        Err(error) => {
-            tracing::warn!(?error, "chain validation failed");
-            return finish(
-                &params,
-                &seq,
-                LoopOutcome::Failed {
-                    reason: RunFailureReason::Internal,
-                    messages: produced,
-                },
-            )
-            .await;
-        }
-    };
+    if let Err(error) = project_and_validate(&params.history) {
+        tracing::warn!(?error, "chain validation failed");
+        return finish(
+            &params,
+            &seq,
+            LoopOutcome::Failed {
+                reason: RunFailureReason::Internal,
+                messages: produced,
+            },
+        )
+        .await;
+    }
 
     let specs: Vec<ToolSpec> = params.tools.iter().map(|t| t.spec()).collect();
 
-    let outcome = drive_turns(&params, &seq, &specs, chain, &mut produced).await;
+    let outcome = drive_turns(&params, &seq, &specs, params.history.clone(), &mut produced).await;
 
     finish(&params, &seq, outcome).await
 }
@@ -146,10 +161,12 @@ async fn drive_turns(
     params: &LoopParams,
     seq: &Arc<AtomicU64>,
     specs: &[ToolSpec],
-    mut chain: Vec<ModelMessage>,
+    mut working: Vec<Message>,
     produced: &mut Vec<Message>,
 ) -> LoopOutcome {
     let mut turn: u32 = 0;
+    // Set after the single transparent ContextOverflow retry (SPEC §10).
+    let mut overflow_retried = false;
     loop {
         turn += 1;
         if let Some(max) = params.max_turns {
@@ -160,6 +177,19 @@ async fn drive_turns(
                 };
             }
         }
+
+        // The provider-visible chain is always a projection of the working
+        // message list; compaction below rewrites `working` and re-projects.
+        let mut chain = match project_and_validate(&working) {
+            Ok(chain) => chain,
+            Err(error) => {
+                tracing::warn!(?error, "chain validation failed");
+                return LoopOutcome::Failed {
+                    reason: RunFailureReason::Internal,
+                    messages: std::mem::take(produced),
+                };
+            }
+        };
 
         let system_prompt = match &params.prompt {
             Some(composer) => {
@@ -190,59 +220,22 @@ async fn drive_turns(
             None => params.system_prompt.clone(),
         };
 
-        let request = ModelRequest {
-            model: params.model.clone(),
-            system_prompt,
-            messages: chain.clone(),
-            tools: specs.to_vec(),
-            reasoning: params.reasoning,
-            generation: params.generation.clone(),
-            provider_options: params.provider_options.clone(),
-        };
-
-        if let Err(reason) =
-            validate_request_capabilities(&params.provider.id(), &request, &params.capabilities)
-        {
-            return LoopOutcome::Failed {
-                reason,
-                messages: std::mem::take(produced),
-            };
-        }
-
-        let measurement = match params
-            .token_counter
-            .count_input(&request, params.credentials.as_ref(), params.cancel.clone())
-            .await
-        {
-            Ok(m) => m,
-            Err(ProviderError::Cancelled) => {
-                return LoopOutcome::Cancelled {
-                    messages: std::mem::take(produced),
+        // ---- input budget + compaction cycle (SPEC §10) ----
+        let request =
+            match budget_phase(params, specs, &system_prompt, &mut working, &mut chain).await {
+                BudgetPhase::Ready { request } => request,
+                BudgetPhase::Cancelled => {
+                    return LoopOutcome::Cancelled {
+                        messages: std::mem::take(produced),
+                    }
                 }
-            }
-            Err(error) => {
-                return LoopOutcome::Failed {
-                    reason: RunFailureReason::Provider(error),
-                    messages: std::mem::take(produced),
+                BudgetPhase::Failed(reason) => {
+                    return LoopOutcome::Failed {
+                        reason,
+                        messages: std::mem::take(produced),
+                    }
                 }
-            }
-        };
-
-        if let BudgetVerdict::Exceeded {
-            measured_tokens,
-            available_tokens,
-            source,
-        } = evaluate(&params.capabilities, &measurement, &params.budget)
-        {
-            return LoopOutcome::Failed {
-                reason: RunFailureReason::ContextBudgetExceeded {
-                    measured_tokens,
-                    available_tokens,
-                    source,
-                },
-                messages: std::mem::take(produced),
             };
-        }
 
         if let Err(reason) = params.hooks.on_turn_started(turn).await {
             return LoopOutcome::Failed {
@@ -253,21 +246,54 @@ async fn drive_turns(
 
         emit(params, seq, RealtimeEvent::TurnStarted { turn }).await;
 
-        let stream = match params
-            .provider
-            .stream(request, params.credentials.as_ref(), params.cancel.clone())
-            .await
-        {
-            Ok(s) => s,
-            Err(ProviderError::Cancelled) => {
-                return LoopOutcome::Cancelled {
-                    messages: std::mem::take(produced),
+        let mut request = request;
+        let stream = loop {
+            match params
+                .provider
+                .stream(
+                    request.clone(),
+                    params.credentials.as_ref(),
+                    params.cancel.clone(),
+                )
+                .await
+            {
+                Ok(stream) => break stream,
+                Err(ProviderError::Cancelled) => {
+                    return LoopOutcome::Cancelled {
+                        messages: std::mem::take(produced),
+                    }
                 }
-            }
-            Err(error) => {
-                return LoopOutcome::Failed {
-                    reason: RunFailureReason::Provider(error),
-                    messages: std::mem::take(produced),
+                // ContextOverflow before any semantic output: one forced
+                // compaction, then a single re-invocation (SPEC §10).
+                Err(ProviderError::ContextOverflow)
+                    if !overflow_retried && params.compaction.is_some() =>
+                {
+                    overflow_retried = true;
+                    match forced_compaction(params, specs, &system_prompt, &mut working, &mut chain)
+                        .await
+                    {
+                        ForcedCompaction::Succeeded { next_request } => {
+                            request = next_request;
+                            continue;
+                        }
+                        ForcedCompaction::Cancelled => {
+                            return LoopOutcome::Cancelled {
+                                messages: std::mem::take(produced),
+                            }
+                        }
+                        ForcedCompaction::Failed => {
+                            return LoopOutcome::Failed {
+                                reason: RunFailureReason::Provider(ProviderError::ContextOverflow),
+                                messages: std::mem::take(produced),
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    return LoopOutcome::Failed {
+                        reason: RunFailureReason::Provider(error),
+                        messages: std::mem::take(produced),
+                    }
                 }
             }
         };
@@ -353,12 +379,14 @@ async fn drive_turns(
         emit(params, seq, RealtimeEvent::TurnCompleted { finish_reason }).await;
 
         if calls.is_empty() {
-            // The assistant reply stays in the chain when steering continues
-            // the run, so the model sees its own prior answer.
-            chain.push(ModelMessage::Assistant {
+            // The assistant reply stays in the working context when steering
+            // continues the run, so the model sees its own prior answer.
+            working.push(Message::Assistant {
                 blocks: assistant_blocks,
+                finish_reason,
+                truncated: false,
             });
-            match drain_steer(params, seq, &mut chain).await {
+            match drain_steer(params, seq, &mut working).await {
                 Err(reason) => {
                     return LoopOutcome::Failed {
                         reason,
@@ -544,10 +572,12 @@ async fn drive_turns(
             };
         }
 
-        chain.push(ModelMessage::Assistant {
+        working.push(Message::Assistant {
             blocks: assistant_blocks,
+            finish_reason,
+            truncated: false,
         });
-        chain.push(ModelMessage::ToolResults {
+        working.push(Message::ToolResult {
             results: results.clone(),
         });
         produced.push(Message::ToolResult { results });
@@ -558,7 +588,7 @@ async fn drive_turns(
             };
         }
 
-        match drain_steer(params, seq, &mut chain).await {
+        match drain_steer(params, seq, &mut working).await {
             Err(reason) => {
                 return LoopOutcome::Failed {
                     reason,
@@ -571,13 +601,268 @@ async fn drive_turns(
     }
 }
 
+/// Outcome of the per-turn input budget + compaction cycle.
+enum BudgetPhase {
+    Ready { request: ModelRequest },
+    Cancelled,
+    Failed(RunFailureReason),
+}
+
+fn build_model_request(
+    params: &LoopParams,
+    specs: &[ToolSpec],
+    system_prompt: &str,
+    chain: &[ModelMessage],
+) -> ModelRequest {
+    ModelRequest {
+        model: params.model.clone(),
+        system_prompt: system_prompt.to_string(),
+        messages: chain.to_vec(),
+        tools: specs.to_vec(),
+        reasoning: params.reasoning,
+        generation: params.generation.clone(),
+        provider_options: params.provider_options.clone(),
+    }
+}
+
+async fn count_input(
+    params: &LoopParams,
+    request: &ModelRequest,
+) -> Result<TokenMeasurement, BudgetPhase> {
+    params
+        .token_counter
+        .count_input(request, params.credentials.as_ref(), params.cancel.clone())
+        .await
+        .map_err(|error| match error {
+            ProviderError::Cancelled => BudgetPhase::Cancelled,
+            other => BudgetPhase::Failed(RunFailureReason::Provider(other)),
+        })
+}
+
+fn exceeded_reason(params: &LoopParams, measurement: &TokenMeasurement) -> RunFailureReason {
+    match evaluate(&params.capabilities, measurement, &params.budget) {
+        BudgetVerdict::Exceeded {
+            measured_tokens,
+            available_tokens,
+            source,
+        } => RunFailureReason::ContextBudgetExceeded {
+            measured_tokens,
+            available_tokens,
+            source,
+        },
+        // Caller only uses this in exceeded states; degrade gracefully.
+        BudgetVerdict::Within { .. } => RunFailureReason::ContextBudgetExceeded {
+            measured_tokens: measurement.input_tokens,
+            available_tokens: 0,
+            source: measurement.source,
+        },
+    }
+}
+
+/// Input budget gate with the compaction cycle (SPEC §10):
+/// 1. count tokens; Exceeded (or above `trigger_ratio` while Within) with
+///    compaction enabled triggers summarization of the oldest turns;
+/// 2. the checkpoint goes through `on_summary_checkpoint` (persist-first);
+/// 3. re-count: Within → proceed; still exceeded but strictly decreasing →
+///    retry within `max_attempts`; otherwise fail ContextBudgetExceeded.
+/// Compaction disabled preserves the pre-existing behavior (Exceeded fails).
+#[allow(clippy::too_many_arguments)]
+async fn budget_phase(
+    params: &LoopParams,
+    specs: &[ToolSpec],
+    system_prompt: &str,
+    working: &mut Vec<Message>,
+    chain: &mut Vec<ModelMessage>,
+) -> BudgetPhase {
+    let request = build_model_request(params, specs, system_prompt, chain);
+    if let Err(reason) =
+        validate_request_capabilities(&params.provider.id(), &request, &params.capabilities)
+    {
+        return BudgetPhase::Failed(reason);
+    }
+    let measurement = match count_input(params, &request).await {
+        Ok(m) => m,
+        Err(phase) => return phase,
+    };
+    let verdict = evaluate(&params.capabilities, &measurement, &params.budget);
+    let Some(config) = params.compaction else {
+        return match verdict {
+            BudgetVerdict::Exceeded { .. } => {
+                BudgetPhase::Failed(exceeded_reason(params, &measurement))
+            }
+            BudgetVerdict::Within { .. } => BudgetPhase::Ready { request },
+        };
+    };
+    let triggered = match verdict {
+        BudgetVerdict::Exceeded { .. } => true,
+        BudgetVerdict::Within { available_tokens } => {
+            (measurement.input_tokens as f64) > (available_tokens as f64) * config.trigger_ratio
+        }
+    };
+    if !triggered {
+        return BudgetPhase::Ready { request };
+    }
+
+    let mut current = measurement;
+    let mut ready: Option<(ModelRequest, TokenMeasurement)> = None;
+    for _attempt in 0..config.max_attempts {
+        let Some((cover_len, retain_from)) =
+            select_compaction_range(working, config.keep_recent_turns)
+        else {
+            // Nothing left that can be compacted.
+            return BudgetPhase::Failed(exceeded_reason(params, &current));
+        };
+        let summary_model = params.compaction_selector.select_model(&params.model);
+        let covered = working[..cover_len].to_vec();
+        let text = tokio::select! {
+            biased;
+            _ = params.cancel.cancelled() => return BudgetPhase::Cancelled,
+            text = generate_summary(
+                params.provider.as_ref(),
+                params.credentials.as_ref(),
+                params.cancel.clone(),
+                &summary_model,
+                &covered,
+            ) => match text {
+                Ok(text) => text,
+                Err(ProviderError::Cancelled) => return BudgetPhase::Cancelled,
+                // Truncated/invalid summary or provider hiccup: counts as
+                // an attempt; the working context is left untouched.
+                Err(_) => continue,
+            },
+        };
+        let payload = SummaryPayload {
+            text: text.clone(),
+            covered_message_count: cover_len,
+            retain_from,
+            source_hash: source_hash(&covered),
+            usage: Usage::default(),
+        };
+        if let Err(reason) = params.hooks.on_summary_checkpoint(&payload).await {
+            return BudgetPhase::Failed(reason);
+        }
+        *working = apply_summary(working, &text, retain_from);
+        *chain = match project_and_validate(working) {
+            Ok(chain) => chain,
+            Err(error) => {
+                tracing::warn!(?error, "post-compaction chain validation failed");
+                return BudgetPhase::Failed(RunFailureReason::Internal);
+            }
+        };
+        let next_request = build_model_request(params, specs, system_prompt, chain);
+        let next = match count_input(params, &next_request).await {
+            Ok(m) => m,
+            Err(phase) => return phase,
+        };
+        match evaluate(&params.capabilities, &next, &params.budget) {
+            BudgetVerdict::Within { .. } => {
+                ready = Some((next_request, next));
+                break;
+            }
+            BudgetVerdict::Exceeded { .. } => {
+                if next.input_tokens < current.input_tokens {
+                    // Strictly decreasing: keep compacting while turns
+                    // remain and attempts allow.
+                    current = next;
+                    continue;
+                }
+                return BudgetPhase::Failed(exceeded_reason(params, &next));
+            }
+        }
+    }
+    if let Some((request, _)) = ready {
+        return BudgetPhase::Ready { request };
+    }
+    // Attempts exhausted while still exceeding the window.
+    return BudgetPhase::Failed(exceeded_reason(params, &current));
+}
+
+/// Outcome of the single forced compaction after a provider
+/// ContextOverflow (SPEC §10).
+enum ForcedCompaction {
+    Succeeded { next_request: ModelRequest },
+    Cancelled,
+    Failed,
+}
+
+/// One forced compaction attempt ignoring the trigger threshold. Failure of
+/// any step fails the run with the original ContextOverflow; the working
+/// context is never silently dropped.
+async fn forced_compaction(
+    params: &LoopParams,
+    specs: &[ToolSpec],
+    system_prompt: &str,
+    working: &mut Vec<Message>,
+    chain: &mut Vec<ModelMessage>,
+) -> ForcedCompaction {
+    let Some(config) = params.compaction else {
+        return ForcedCompaction::Failed;
+    };
+    let Some((cover_len, retain_from)) = select_compaction_range(working, config.keep_recent_turns)
+    else {
+        return ForcedCompaction::Failed;
+    };
+    let summary_model = params.compaction_selector.select_model(&params.model);
+    let covered = working[..cover_len].to_vec();
+    let text = tokio::select! {
+        biased;
+        _ = params.cancel.cancelled() => return ForcedCompaction::Cancelled,
+        text = generate_summary(
+            params.provider.as_ref(),
+            params.credentials.as_ref(),
+            params.cancel.clone(),
+            &summary_model,
+            &covered,
+        ) => match text {
+            Ok(text) => text,
+            Err(ProviderError::Cancelled) => return ForcedCompaction::Cancelled,
+            Err(_) => return ForcedCompaction::Failed,
+        },
+    };
+    let payload = SummaryPayload {
+        text: text.clone(),
+        covered_message_count: cover_len,
+        retain_from,
+        source_hash: source_hash(&covered),
+        usage: Usage::default(),
+    };
+    if params.hooks.on_summary_checkpoint(&payload).await.is_err() {
+        return ForcedCompaction::Failed;
+    }
+    *working = apply_summary(working, &text, retain_from);
+    *chain = match project_and_validate(working) {
+        Ok(chain) => chain,
+        Err(error) => {
+            tracing::warn!(?error, "post-compaction chain validation failed");
+            return ForcedCompaction::Failed;
+        }
+    };
+    let next_request = build_model_request(params, specs, system_prompt, chain);
+    match count_input(params, &next_request).await {
+        Ok(measurement) => {
+            if matches!(
+                evaluate(&params.capabilities, &measurement, &params.budget),
+                BudgetVerdict::Exceeded { .. }
+            ) {
+                ForcedCompaction::Failed
+            } else {
+                ForcedCompaction::Succeeded {
+                    next_request: next_request,
+                }
+            }
+        }
+        Err(BudgetPhase::Cancelled) => ForcedCompaction::Cancelled,
+        Err(_) => ForcedCompaction::Failed,
+    }
+}
+
 /// Drains steer input at a safe point (§7): a single drain per call site. If
 /// items were injected, they are appended as user messages and the caller
 /// should start the next turn; an empty result means no steering input.
 async fn drain_steer(
     params: &LoopParams,
     seq: &Arc<AtomicU64>,
-    chain: &mut Vec<ModelMessage>,
+    working: &mut Vec<Message>,
 ) -> Result<Vec<String>, RunFailureReason> {
     let Some(steer) = params.steer.as_ref() else {
         return Ok(Vec::new());
@@ -588,7 +873,7 @@ async fn drain_steer(
     }
     params.hooks.on_steer_applied(&items).await?;
     for item in &items {
-        chain.push(ModelMessage::User {
+        working.push(Message::User {
             blocks: vec![ContentBlock::Text { text: item.clone() }],
         });
     }

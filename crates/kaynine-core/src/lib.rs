@@ -2,6 +2,7 @@ pub mod agent_loop;
 pub mod assembler;
 pub mod budget;
 pub mod chain;
+pub mod compaction;
 pub mod context;
 pub mod error;
 pub mod event;

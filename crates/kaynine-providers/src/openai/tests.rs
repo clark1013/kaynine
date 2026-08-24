@@ -438,3 +438,26 @@ async fn openai_image_content_rejected() {
         .unwrap();
     assert!(matches!(err, ProviderError::InvalidRequest(_)));
 }
+
+#[test]
+fn openai_summary_projects_as_user_input_text() {
+    let provider = OpenAiProvider::new("http://127.0.0.1:1").unwrap();
+    let mut request = sample_request();
+    request.messages = vec![
+        ModelMessage::Summary {
+            text: "之前的对话".into(),
+        },
+        ModelMessage::User {
+            blocks: vec![ContentBlock::Text {
+                text: "继续".into(),
+            }],
+        },
+    ];
+    let body = provider.serialize_request(&request).unwrap();
+    let input = body["input"].as_array().unwrap();
+    assert_eq!(input.len(), 2);
+    assert_eq!(input[0]["type"], "message");
+    assert_eq!(input[0]["role"], "user");
+    assert_eq!(input[0]["content"][0]["type"], "input_text");
+    assert_eq!(input[0]["content"][0]["text"], "[对话摘要]\n之前的对话");
+}

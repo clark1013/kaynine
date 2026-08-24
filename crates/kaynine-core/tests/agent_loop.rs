@@ -97,6 +97,8 @@ async fn drive(
         skills: None,
         definition_id: String::new(),
         history,
+        compaction: None,
+        compaction_selector: Arc::new(kaynine_core::compaction::CurrentModelSelector),
         provider_options: serde_json::Value::Null,
         budget: BudgetPolicy {
             reserved_output_tokens: 8_192,
@@ -361,6 +363,8 @@ async fn cancel_during_stream_discards_partial_text() {
         history: vec![Message::User {
             blocks: vec![ContentBlock::Text { text: "q".into() }],
         }],
+        compaction: None,
+        compaction_selector: Arc::new(kaynine_core::compaction::CurrentModelSelector),
         provider_options: serde_json::Value::Null,
         budget: BudgetPolicy::default(),
         events: events_tx,
@@ -422,6 +426,8 @@ async fn cancel_during_tool_batch_synthesizes_results_in_call_order() {
         history: vec![Message::User {
             blocks: vec![ContentBlock::Text { text: "q".into() }],
         }],
+        compaction: None,
+        compaction_selector: Arc::new(kaynine_core::compaction::CurrentModelSelector),
         provider_options: serde_json::Value::Null,
         budget: BudgetPolicy::default(),
         events: events_tx,
@@ -476,6 +482,8 @@ async fn budget_exceeded_fails_before_provider_call() {
         history: vec![Message::User {
             blocks: vec![ContentBlock::Text { text: "q".into() }],
         }],
+        compaction: None,
+        compaction_selector: Arc::new(kaynine_core::compaction::CurrentModelSelector),
         provider_options: serde_json::Value::Null,
         budget: BudgetPolicy::default(),
         events: events_tx,
@@ -530,6 +538,8 @@ async fn capability_mismatch_fails_before_any_request() {
         history: vec![Message::User {
             blocks: vec![ContentBlock::Text { text: "q".into() }],
         }],
+        compaction: None,
+        compaction_selector: Arc::new(kaynine_core::compaction::CurrentModelSelector),
         provider_options: serde_json::Value::Null,
         budget: BudgetPolicy::default(),
         events: events_tx,
@@ -606,6 +616,8 @@ async fn max_turns_exhaustion_fails_as_internal() {
         history: vec![Message::User {
             blocks: vec![ContentBlock::Text { text: "q".into() }],
         }],
+        compaction: None,
+        compaction_selector: Arc::new(kaynine_core::compaction::CurrentModelSelector),
         provider_options: serde_json::Value::Null,
         budget: BudgetPolicy::default(),
         events: events_tx,
@@ -662,6 +674,8 @@ async fn dangling_tool_call_in_history_fails_before_provider_call() {
                 truncated: false,
             },
         ],
+        compaction: None,
+        compaction_selector: Arc::new(kaynine_core::compaction::CurrentModelSelector),
         provider_options: serde_json::Value::Null,
         budget: BudgetPolicy::default(),
         events: events_tx,
@@ -770,6 +784,8 @@ async fn drive_with_hooks(
         history: vec![Message::User {
             blocks: vec![ContentBlock::Text { text: "q".into() }],
         }],
+        compaction: None,
+        compaction_selector: Arc::new(kaynine_core::compaction::CurrentModelSelector),
         provider_options: serde_json::Value::Null,
         budget: BudgetPolicy::default(),
         events: events_tx,
@@ -932,6 +948,8 @@ async fn uncooperative_tool_hits_cancel_grace_in_doubt() {
         history: vec![Message::User {
             blocks: vec![ContentBlock::Text { text: "q".into() }],
         }],
+        compaction: None,
+        compaction_selector: Arc::new(kaynine_core::compaction::CurrentModelSelector),
         provider_options: serde_json::Value::Null,
         budget: BudgetPolicy::default(),
         events: events_tx,
@@ -1008,6 +1026,8 @@ async fn drive_with(
         history: vec![Message::User {
             blocks: vec![ContentBlock::Text { text: "q".into() }],
         }],
+        compaction: None,
+        compaction_selector: Arc::new(kaynine_core::compaction::CurrentModelSelector),
         provider_options: serde_json::Value::Null,
         budget: BudgetPolicy::default(),
         events: events_tx,
@@ -1380,6 +1400,8 @@ async fn drive_with_prompt(
         history: vec![Message::User {
             blocks: vec![ContentBlock::Text { text: "q".into() }],
         }],
+        compaction: None,
+        compaction_selector: Arc::new(kaynine_core::compaction::CurrentModelSelector),
         provider_options: serde_json::Value::Null,
         budget: BudgetPolicy::default(),
         events: events_tx,

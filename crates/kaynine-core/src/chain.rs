@@ -85,7 +85,14 @@ pub fn project_and_validate(history: &[Message]) -> Result<Vec<ModelMessage>, Ch
                     pending.clear();
                 }
             }
-            Message::Summary { .. } => {}
+            Message::Summary { text } => {
+                // A checkpoint replaces everything before it, so nothing can
+                // be pending across it (validation would have failed first).
+                if !pending.is_empty() {
+                    return Err(unsatisfied(&pending, accumulated.len()));
+                }
+                projected.push(ModelMessage::Summary { text: text.clone() });
+            }
         }
     }
 

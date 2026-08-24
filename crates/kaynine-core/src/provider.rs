@@ -71,9 +71,20 @@ pub struct ModelRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "role")]
 pub enum ModelMessage {
-    User { blocks: Vec<ContentBlock> },
-    Assistant { blocks: Vec<ContentBlock> },
-    ToolResults { results: Vec<ToolResultPayload> },
+    User {
+        blocks: Vec<ContentBlock>,
+    },
+    Assistant {
+        blocks: Vec<ContentBlock>,
+    },
+    ToolResults {
+        results: Vec<ToolResultPayload>,
+    },
+    /// Compaction checkpoint (SPEC §4.4): projected to providers as a user
+    /// text message carrying the covered prefix's summary.
+    Summary {
+        text: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,7 +176,7 @@ pub fn validate_request_capabilities(
         ModelMessage::User { blocks } | ModelMessage::Assistant { blocks } => blocks
             .iter()
             .any(|b| matches!(b, ContentBlock::Image { .. })),
-        ModelMessage::ToolResults { .. } => false,
+        ModelMessage::ToolResults { .. } | ModelMessage::Summary { .. } => false,
     });
     if has_image && !capabilities.supports_images {
         return Err(mismatch("images"));
@@ -280,5 +291,16 @@ mod tests {
         let json = serde_json::to_string(&req).unwrap();
         let back: ModelRequest = serde_json::from_str(&json).unwrap();
         assert_eq!(back, req);
+    }
+
+    #[test]
+    fn summary_message_roundtrips_through_serde() {
+        let message = ModelMessage::Summary {
+            text: "摘要".into(),
+        };
+        let json = serde_json::to_string(&message).unwrap();
+        assert!(json.contains(r#""role""#));
+        let back: ModelMessage = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, message);
     }
 }

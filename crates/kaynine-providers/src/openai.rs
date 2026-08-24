@@ -111,6 +111,13 @@ impl OpenAiProvider {
                         }));
                     }
                 }
+                ModelMessage::Summary { text } => {
+                    input.push(json!({
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": format!("[对话摘要]\n{text}")}],
+                    }));
+                }
             }
         }
 

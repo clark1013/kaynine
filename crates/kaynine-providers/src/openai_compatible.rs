@@ -148,6 +148,13 @@ impl OpenAiCompatibleProvider {
                         messages.push(serialize_tool_result(result));
                     }
                 }
+                // Compaction checkpoint (SPEC §10): plain user text message.
+                ModelMessage::Summary { text } => {
+                    messages.push(json!({
+                        "role": "user",
+                        "content": format!("[对话摘要]\n{text}"),
+                    }));
+                }
             }
         }
 
@@ -791,5 +798,28 @@ mod tests {
             .err()
             .unwrap();
         assert!(matches!(err, ProviderError::InvalidRequest(_)));
+    }
+
+    #[test]
+    fn openai_compatible_summary_projects_as_user_text_message() {
+        let provider =
+            OpenAiCompatibleProvider::new("test", "http://127.0.0.1:1", overrides()).unwrap();
+        let mut request = sample_request();
+        request.messages = vec![
+            ModelMessage::Summary {
+                text: "之前的对话".into(),
+            },
+            ModelMessage::User {
+                blocks: vec![ContentBlock::Text {
+                    text: "继续".into(),
+                }],
+            },
+        ];
+        let body = provider.serialize_request(&request).unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 3); // system + summary + user
+        assert_eq!(messages[1]["role"], "user");
+        assert_eq!(messages[1]["content"], "[对话摘要]\n之前的对话");
+        assert_eq!(messages[2]["content"], "继续");
     }
 }
