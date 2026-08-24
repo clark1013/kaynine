@@ -107,26 +107,51 @@ pub struct SummaryRecord {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum AuthoritativeEvent {
-    UserMessageAccepted { entry: EntryRecord },
-    RunStarted { run: RunRecord },
-    TurnStarted { run_id: RunId, turn: u32 },
+    UserMessageAccepted {
+        entry: EntryRecord,
+    },
+    RunStarted {
+        run: RunRecord,
+    },
+    TurnStarted {
+        run_id: RunId,
+        turn: u32,
+    },
     TurnCompleted {
         run_id: RunId,
         turn: u32,
         finish_reason: FinishReason,
     },
-    AssistantMessagePersisted { entry: EntryRecord },
-    ToolCallPlanned { call: ToolCallRecord },
-    PermissionDecided { call_id: ToolCallId, decision: String },
-    ApprovalRequested { call_id: ToolCallId, deadline_unix: i64 },
-    ApprovalResolved { call_id: ToolCallId, approved: bool },
+    AssistantMessagePersisted {
+        entry: EntryRecord,
+    },
+    ToolCallPlanned {
+        call: ToolCallRecord,
+    },
+    PermissionDecided {
+        call_id: ToolCallId,
+        decision: String,
+    },
+    ApprovalRequested {
+        call_id: ToolCallId,
+        deadline_unix: i64,
+    },
+    ApprovalResolved {
+        call_id: ToolCallId,
+        approved: bool,
+    },
     ToolResultRecorded {
         entry: EntryRecord,
         call_id: ToolCallId,
         synthesized: bool,
     },
-    SteerQueued { steer: SteerRecord },
-    SteerApplied { steer_id: String, entry: EntryRecord },
+    SteerQueued {
+        steer: SteerRecord,
+    },
+    SteerApplied {
+        steer_id: String,
+        entry: EntryRecord,
+    },
     ModelChanged {
         model: ModelId,
         reasoning: ReasoningLevel,
@@ -136,7 +161,9 @@ pub enum AuthoritativeEvent {
         from_branch_id: BranchId,
         from_entry_id: Option<EntryId>,
     },
-    SummaryCheckpoint { summary: SummaryRecord },
+    SummaryCheckpoint {
+        summary: SummaryRecord,
+    },
     RunTerminal {
         run_id: RunId,
         state: RunState,
@@ -203,7 +230,9 @@ pub enum ForkOutcome {
         branch: BranchRecord,
         new_revision: u64,
     },
-    RevisionConflict { current_revision: u64 },
+    RevisionConflict {
+        current_revision: u64,
+    },
     NotLeaseHolder,
     NotAncestorOfHead,
     SessionBusy,
@@ -224,10 +253,19 @@ pub struct RecoveryReport {
 #[async_trait]
 pub trait SessionStore: Send + Sync {
     async fn migrate(&self) -> Result<(), KaynineError>;
-    async fn create_session(&self, request: CreateSessionRequest) -> Result<SessionRecord, KaynineError>;
+    async fn create_session(
+        &self,
+        request: CreateSessionRequest,
+    ) -> Result<SessionRecord, KaynineError>;
     async fn list_sessions(&self) -> Result<Vec<SessionRecord>, KaynineError>;
-    async fn get_session(&self, session_id: &SessionId) -> Result<Option<SessionRecord>, KaynineError>;
-    async fn list_branches(&self, session_id: &SessionId) -> Result<Vec<BranchRecord>, KaynineError>;
+    async fn get_session(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<SessionRecord>, KaynineError>;
+    async fn list_branches(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Vec<BranchRecord>, KaynineError>;
     async fn load_chain(&self, head_entry_id: &EntryId) -> Result<Vec<EntryRecord>, KaynineError>;
     async fn list_tool_calls(&self, run_id: &RunId) -> Result<Vec<ToolCallRecord>, KaynineError>;
     async fn list_steers(&self, session_id: &SessionId) -> Result<Vec<SteerRecord>, KaynineError>;
@@ -241,7 +279,11 @@ pub trait SessionStore: Send + Sync {
     ) -> Result<AppendOutcome, KaynineError>;
     async fn fork_branch(&self, request: ForkRequest) -> Result<ForkOutcome, KaynineError>;
     async fn record_command(&self, command: CommandRecord) -> Result<CommandOutcome, KaynineError>;
-    async fn complete_command(&self, command_id: &str, result: serde_json::Value) -> Result<(), KaynineError>;
+    async fn complete_command(
+        &self,
+        command_id: &str,
+        result: serde_json::Value,
+    ) -> Result<(), KaynineError>;
     async fn load_blob(&self, sha256: &str) -> Result<Option<Vec<u8>>, KaynineError>;
     async fn acquire_lease(
         &self,
@@ -255,7 +297,11 @@ pub trait SessionStore: Send + Sync {
         owner: &LeaseOwner,
         ttl_secs: i64,
     ) -> Result<bool, KaynineError>;
-    async fn release_lease(&self, session_id: &SessionId, owner: &LeaseOwner) -> Result<(), KaynineError>;
+    async fn release_lease(
+        &self,
+        session_id: &SessionId,
+        owner: &LeaseOwner,
+    ) -> Result<(), KaynineError>;
     async fn recover_session(
         &self,
         session_id: &SessionId,
@@ -463,7 +509,9 @@ mod tests {
     fn outcomes_roundtrip() {
         let appends = vec![
             AppendOutcome::Appended { new_revision: 2 },
-            AppendOutcome::RevisionConflict { current_revision: 1 },
+            AppendOutcome::RevisionConflict {
+                current_revision: 1,
+            },
             AppendOutcome::NotLeaseHolder,
             AppendOutcome::LeaseExpired,
         ];
@@ -491,7 +539,9 @@ mod tests {
                 branch: branch_record(),
                 new_revision: 5,
             },
-            ForkOutcome::RevisionConflict { current_revision: 4 },
+            ForkOutcome::RevisionConflict {
+                current_revision: 4,
+            },
             ForkOutcome::NotLeaseHolder,
             ForkOutcome::NotAncestorOfHead,
             ForkOutcome::SessionBusy,
