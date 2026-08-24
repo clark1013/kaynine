@@ -100,4 +100,10 @@ mod tests {
         let verdict = evaluate(&caps(1_000), &measurement(0, 0), &policy());
         assert!(matches!(verdict, BudgetVerdict::Exceeded { .. }));
     }
+
+    #[test]
+    fn within_at_exact_boundary_is_inclusive() {
+        let verdict = evaluate(&caps(200_000), &measurement(189_000, 0), &policy());
+        assert!(matches!(verdict, BudgetVerdict::Within { available_tokens: 189_000 }));
+    }
 }
