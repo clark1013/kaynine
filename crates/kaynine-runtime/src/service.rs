@@ -55,6 +55,9 @@ pub struct StartRunRequest {
     /// per-decision timeout; Ask decisions wait for `resolve_approval`.
     /// None → approval mode DisabledFailClosed: Ask fails closed.
     pub approval_timeout: Option<Duration>,
+    /// When set, the loop composes the system prompt through this composer
+    /// at every turn (SPEC §9); None falls back to `system_prompt`.
+    pub prompt: Option<Arc<kaynine_core::prompt::PromptComposer>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -9,11 +9,13 @@ use crate::policy::{
     ApprovalDecision, ApprovalHandler, ApprovalRequest, Decision, Policy, PolicyRequest,
     SteerSource,
 };
+use crate::prompt::{PromptComposer, PromptContext};
 use crate::provider::{
     validate_request_capabilities, CredentialProvider, GenerationOptions, ModelCapabilities,
     ModelMessage, ModelProvider, ModelRequest, ProviderEvent, ProviderStream, ReasoningLevel,
     TokenCounter,
 };
+use crate::skill::SkillRegistry;
 use crate::tool::{
     Concurrency, PreparedToolCall, Tool, ToolContext, ToolExecutionContext, ToolProgress, ToolSpec,
 };
@@ -73,6 +75,15 @@ pub struct LoopParams {
     pub generation: GenerationOptions,
     pub capabilities: ModelCapabilities,
     pub system_prompt: String,
+    /// When set, the system prompt is recomposed via this composer at every
+    /// turn start (SPEC §9); `system_prompt` above is the static fallback.
+    pub prompt: Option<Arc<PromptComposer>>,
+    /// Skill registry exposed to custom prompt layers via PromptContext.
+    /// Hosts that want the catalog in the prompt add SkillCatalogLayer to
+    /// the composer themselves.
+    pub skills: Option<Arc<SkillRegistry>>,
+    /// Agent definition id carried into PromptContext.
+    pub definition_id: String,
     pub history: Vec<Message>,
     pub provider_options: serde_json::Value,
     pub budget: BudgetPolicy,
@@ -150,9 +161,38 @@ async fn drive_turns(
             }
         }
 
+        let system_prompt = match &params.prompt {
+            Some(composer) => {
+                let context = PromptContext {
+                    session_id: params.session_id.clone(),
+                    run_id: params.run_id.clone(),
+                    turn,
+                    definition_id: params.definition_id.clone(),
+                    skill_catalog: params
+                        .skills
+                        .as_ref()
+                        .map(|registry| registry.summaries())
+                        .unwrap_or_default(),
+                };
+                match composer
+                    .render_system_prompt(&context, Some(&params.provider.id()))
+                    .await
+                {
+                    Ok(prompt) => prompt,
+                    Err(error) => {
+                        return LoopOutcome::Failed {
+                            reason: RunFailureReason::Prompt(error),
+                            messages: std::mem::take(produced),
+                        }
+                    }
+                }
+            }
+            None => params.system_prompt.clone(),
+        };
+
         let request = ModelRequest {
             model: params.model.clone(),
-            system_prompt: params.system_prompt.clone(),
+            system_prompt,
             messages: chain.clone(),
             tools: specs.to_vec(),
             reasoning: params.reasoning,

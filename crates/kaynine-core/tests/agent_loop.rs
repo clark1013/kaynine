@@ -93,6 +93,9 @@ async fn drive(
         generation: GenerationOptions::default(),
         capabilities: caps(),
         system_prompt: "system".into(),
+        prompt: None,
+        skills: None,
+        definition_id: String::new(),
         history,
         provider_options: serde_json::Value::Null,
         budget: BudgetPolicy {
@@ -352,6 +355,9 @@ async fn cancel_during_stream_discards_partial_text() {
         generation: GenerationOptions::default(),
         capabilities: caps(),
         system_prompt: String::new(),
+        prompt: None,
+        skills: None,
+        definition_id: String::new(),
         history: vec![Message::User {
             blocks: vec![ContentBlock::Text { text: "q".into() }],
         }],
@@ -410,6 +416,9 @@ async fn cancel_during_tool_batch_synthesizes_results_in_call_order() {
         generation: GenerationOptions::default(),
         capabilities: caps(),
         system_prompt: String::new(),
+        prompt: None,
+        skills: None,
+        definition_id: String::new(),
         history: vec![Message::User {
             blocks: vec![ContentBlock::Text { text: "q".into() }],
         }],
@@ -461,6 +470,9 @@ async fn budget_exceeded_fails_before_provider_call() {
         generation: GenerationOptions::default(),
         capabilities: caps(),
         system_prompt: String::new(),
+        prompt: None,
+        skills: None,
+        definition_id: String::new(),
         history: vec![Message::User {
             blocks: vec![ContentBlock::Text { text: "q".into() }],
         }],
@@ -512,6 +524,9 @@ async fn capability_mismatch_fails_before_any_request() {
         generation: GenerationOptions::default(),
         capabilities: provider.capabilities,
         system_prompt: String::new(),
+        prompt: None,
+        skills: None,
+        definition_id: String::new(),
         history: vec![Message::User {
             blocks: vec![ContentBlock::Text { text: "q".into() }],
         }],
@@ -585,6 +600,9 @@ async fn max_turns_exhaustion_fails_as_internal() {
         generation: GenerationOptions::default(),
         capabilities: caps(),
         system_prompt: String::new(),
+        prompt: None,
+        skills: None,
+        definition_id: String::new(),
         history: vec![Message::User {
             blocks: vec![ContentBlock::Text { text: "q".into() }],
         }],
@@ -627,6 +645,9 @@ async fn dangling_tool_call_in_history_fails_before_provider_call() {
         generation: GenerationOptions::default(),
         capabilities: caps(),
         system_prompt: String::new(),
+        prompt: None,
+        skills: None,
+        definition_id: String::new(),
         history: vec![
             Message::User {
                 blocks: vec![ContentBlock::Text { text: "q".into() }],
@@ -743,6 +764,9 @@ async fn drive_with_hooks(
         generation: GenerationOptions::default(),
         capabilities: caps(),
         system_prompt: String::new(),
+        prompt: None,
+        skills: None,
+        definition_id: String::new(),
         history: vec![Message::User {
             blocks: vec![ContentBlock::Text { text: "q".into() }],
         }],
@@ -902,6 +926,9 @@ async fn uncooperative_tool_hits_cancel_grace_in_doubt() {
         generation: GenerationOptions::default(),
         capabilities: caps(),
         system_prompt: String::new(),
+        prompt: None,
+        skills: None,
+        definition_id: String::new(),
         history: vec![Message::User {
             blocks: vec![ContentBlock::Text { text: "q".into() }],
         }],
@@ -975,6 +1002,9 @@ async fn drive_with(
         generation: GenerationOptions::default(),
         capabilities: caps(),
         system_prompt: String::new(),
+        prompt: None,
+        skills: None,
+        definition_id: String::new(),
         history: vec![Message::User {
             blocks: vec![ContentBlock::Text { text: "q".into() }],
         }],
@@ -1288,4 +1318,141 @@ async fn mixed_concurrency_batch_runs_sequentially() {
     .await;
     assert!(matches!(outcome, LoopOutcome::Completed { .. }));
     assert!(started.elapsed() >= Duration::from_millis(600));
+}
+
+use kaynine_core::error::PromptError;
+use kaynine_core::prompt::{PromptComposer, PromptContext, PromptFragment, PromptLayer};
+use kaynine_core::testing::FailingLayer;
+
+/// Dynamic layer embedding the current turn number in its output.
+struct TurnLayer;
+
+#[async_trait::async_trait]
+impl PromptLayer for TurnLayer {
+    fn id(&self) -> &str {
+        "turn-dynamic"
+    }
+    fn priority(&self) -> i32 {
+        500
+    }
+    async fn render(&self, context: &PromptContext) -> Result<Option<PromptFragment>, PromptError> {
+        Ok(Some(PromptFragment {
+            content: format!("turn {}", context.turn),
+        }))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drive_with_prompt(
+    provider_scripts: Vec<ScriptedResponse>,
+    tools: Vec<Arc<dyn Tool>>,
+    prompt: Option<Arc<PromptComposer>>,
+) -> (LoopOutcome, Arc<FakeProvider>) {
+    let provider = Arc::new(FakeProvider::new(caps()));
+    for script in provider_scripts {
+        match script {
+            ScriptedResponse::Events(events) => provider.push_events(events),
+            ScriptedResponse::EventsThenHang(events) => provider.push_events_then_hang(events),
+            ScriptedResponse::EventsThenError(events, error) => {
+                provider.push_events_then_error(events, error)
+            }
+            ScriptedResponse::Error(error) => provider.push_error(error),
+            ScriptedResponse::Hang => provider.push_hang(),
+        }
+    }
+    let (events_tx, _events_rx) = mpsc::channel(1024);
+    let params = LoopParams {
+        session_id: SessionId::from("s1"),
+        branch_id: BranchId::from("b1"),
+        run_id: RunId::from("r1"),
+        provider: provider.clone(),
+        token_counter: Arc::new(FakeTokenCounter::fixed(1_000)),
+        credentials: Arc::new(FakeCredentialProvider::default()),
+        tools,
+        model: ModelId::from("test-model"),
+        reasoning: ReasoningLevel::Off,
+        generation: GenerationOptions::default(),
+        capabilities: caps(),
+        system_prompt: "fallback".into(),
+        prompt,
+        skills: None,
+        definition_id: "defs/agent".into(),
+        history: vec![Message::User {
+            blocks: vec![ContentBlock::Text { text: "q".into() }],
+        }],
+        provider_options: serde_json::Value::Null,
+        budget: BudgetPolicy::default(),
+        events: events_tx,
+        cancel: CancellationToken::new(),
+        max_turns: Some(10),
+        hooks: Arc::new(NoopHooks),
+        cancel_grace: Duration::from_secs(30),
+        policy: Arc::new(kaynine_core::policy::AllowAllPolicy),
+        approval: None,
+        steer: None,
+    };
+    let outcome = run_agent_loop(params).await;
+    (outcome, provider)
+}
+
+#[tokio::test]
+async fn composer_renders_per_turn_system_prompt() {
+    let composer = Arc::new(PromptComposer::new(
+        vec![
+            Arc::new(TurnLayer),
+            Arc::new(kaynine_core::testing::StaticLayer::new(
+                "base",
+                100,
+                Some("base"),
+            )),
+        ],
+        Vec::new(),
+    ));
+    let (outcome, provider) = drive_with_prompt(
+        vec![
+            ScriptedResponse::Events(tool_call_events(&[("c1", "echo", "{}")])),
+            ScriptedResponse::Events(text_events("完成")),
+        ],
+        vec![Arc::new(ScriptedTool::echo("echo"))],
+        Some(composer),
+    )
+    .await;
+    assert!(matches!(outcome, LoopOutcome::Completed { .. }));
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].system_prompt, "base\n\nturn 1");
+    assert_eq!(requests[1].system_prompt, "base\n\nturn 2");
+}
+
+#[tokio::test]
+async fn prompt_render_error_fails_run_as_prompt_failure() {
+    let composer = Arc::new(PromptComposer::new(
+        vec![Arc::new(FailingLayer)],
+        Vec::new(),
+    ));
+    let (outcome, provider) = drive_with_prompt(
+        vec![ScriptedResponse::Events(text_events("不应到达"))],
+        vec![],
+        Some(composer),
+    )
+    .await;
+    match &outcome {
+        LoopOutcome::Failed { reason, .. } => {
+            assert!(matches!(reason, RunFailureReason::Prompt(_)))
+        }
+        other => panic!("expected failed prompt, got {other:?}"),
+    }
+    assert!(provider.requests().is_empty());
+}
+
+#[tokio::test]
+async fn no_composer_falls_back_to_static_system_prompt() {
+    let (outcome, provider) = drive_with_prompt(
+        vec![ScriptedResponse::Events(text_events("答案"))],
+        vec![],
+        None,
+    )
+    .await;
+    assert!(matches!(outcome, LoopOutcome::Completed { .. }));
+    assert_eq!(provider.requests()[0].system_prompt, "fallback");
 }
