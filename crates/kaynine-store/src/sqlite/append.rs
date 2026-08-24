@@ -520,6 +520,15 @@ pub(crate) fn apply_event(
             .map_err(store_err)?;
             Ok(())
         }
+        AuthoritativeEvent::SessionMetadataUpdated { metadata } => {
+            let encoded = serde_json::to_string(metadata).map_err(|e| internal(e.to_string()))?;
+            tx.execute(
+                "UPDATE sessions SET metadata = ?1, updated_at_unix = (SELECT unixepoch()) WHERE session_id = ?2",
+                rusqlite::params![encoded, session_id.0],
+            )
+            .map_err(store_err)?;
+            Ok(())
+        }
         AuthoritativeEvent::TurnStarted { .. }
         | AuthoritativeEvent::TurnCompleted { .. }
         | AuthoritativeEvent::PermissionDecided { .. } => Ok(()),

@@ -157,6 +157,9 @@ pub enum AuthoritativeEvent {
         model: ModelId,
         reasoning: ReasoningLevel,
     },
+    SessionMetadataUpdated {
+        metadata: serde_json::Value,
+    },
     BranchForked {
         new_branch: BranchRecord,
         from_branch_id: BranchId,
@@ -448,6 +451,9 @@ mod tests {
                 model: ModelId::from("model-2"),
                 reasoning: ReasoningLevel::High,
             },
+            AuthoritativeEvent::SessionMetadataUpdated {
+                metadata: json!({"k": "v"}),
+            },
             AuthoritativeEvent::BranchForked {
                 new_branch: branch_record(),
                 from_branch_id: BranchId::from("branch-1"),
@@ -465,7 +471,7 @@ mod tests {
         for event in &events {
             assert_eq!(&roundtrip(event), event);
         }
-        assert_eq!(events.len(), 16);
+        assert_eq!(events.len(), 17);
     }
 
     #[test]

@@ -1,9 +1,9 @@
-use kaynine_core::agent_loop::{run_agent_loop, LoopOutcome, LoopParams};
+use kaynine_core::agent_loop::{run_agent_loop, LoopOutcome, LoopParams, NoopHooks, RunHooks};
 use kaynine_core::budget::BudgetPolicy;
 use kaynine_core::error::{ProviderError, RunFailureReason};
 use kaynine_core::event::{EventEnvelope, RealtimeEvent};
 use kaynine_core::ids::{BranchId, ModelId, RunId, SessionId, ToolCallId};
-use kaynine_core::message::{ContentBlock, FinishReason, Message};
+use kaynine_core::message::{ContentBlock, FinishReason, Message, ToolResultPayload};
 use kaynine_core::provider::{
     GenerationOptions, ModelCapabilities, ModelMessage, ProviderEvent, ReasoningLevel,
 };
@@ -102,6 +102,8 @@ async fn drive(
         events: events_tx,
         cancel: CancellationToken::new(),
         max_turns: Some(10),
+        hooks: Arc::new(NoopHooks),
+        cancel_grace: Duration::from_secs(30),
     };
     let outcome = run_agent_loop(params).await;
     let mut collected = Vec::new();
@@ -355,6 +357,8 @@ async fn cancel_during_stream_discards_partial_text() {
         events: events_tx,
         cancel: cancel.clone(),
         max_turns: Some(10),
+        hooks: Arc::new(NoopHooks),
+        cancel_grace: Duration::from_secs(30),
     };
     let outcome = run_agent_loop(params).await;
     assert!(matches!(outcome, LoopOutcome::Cancelled { ref messages } if messages.is_empty()));
@@ -408,6 +412,8 @@ async fn cancel_during_tool_batch_synthesizes_results_in_call_order() {
         events: events_tx,
         cancel: cancel.clone(),
         max_turns: Some(10),
+        hooks: Arc::new(NoopHooks),
+        cancel_grace: Duration::from_secs(30),
     };
     let outcome = run_agent_loop(params).await;
     match &outcome {
@@ -454,6 +460,8 @@ async fn budget_exceeded_fails_before_provider_call() {
         events: events_tx,
         cancel: CancellationToken::new(),
         max_turns: Some(10),
+        hooks: Arc::new(NoopHooks),
+        cancel_grace: Duration::from_secs(30),
     };
     let outcome = run_agent_loop(params).await;
     match &outcome {
@@ -500,6 +508,8 @@ async fn capability_mismatch_fails_before_any_request() {
         events: events_tx,
         cancel: CancellationToken::new(),
         max_turns: Some(10),
+        hooks: Arc::new(NoopHooks),
+        cancel_grace: Duration::from_secs(30),
     };
     let outcome = run_agent_loop(params).await;
     match &outcome {
@@ -568,6 +578,8 @@ async fn max_turns_exhaustion_fails_as_internal() {
         events: events_tx,
         cancel: CancellationToken::new(),
         max_turns: Some(1),
+        hooks: Arc::new(NoopHooks),
+        cancel_grace: Duration::from_secs(30),
     };
     let outcome = run_agent_loop(params).await;
     match &outcome {
@@ -616,6 +628,8 @@ async fn dangling_tool_call_in_history_fails_before_provider_call() {
         events: events_tx,
         cancel: CancellationToken::new(),
         max_turns: Some(10),
+        hooks: Arc::new(NoopHooks),
+        cancel_grace: Duration::from_secs(30),
     };
     let outcome = run_agent_loop(params).await;
     assert!(matches!(
@@ -626,4 +640,268 @@ async fn dangling_tool_call_in_history_fails_before_provider_call() {
         }
     ));
     assert!(provider.requests().is_empty());
+}
+
+struct RecordingHooks {
+    log: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+#[async_trait::async_trait]
+impl RunHooks for RecordingHooks {
+    async fn on_turn_started(&self, turn: u32) -> Result<(), RunFailureReason> {
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("turn_started:{turn}"));
+        Ok(())
+    }
+    async fn on_assistant_message(&self, _message: &Message) -> Result<(), RunFailureReason> {
+        self.log.lock().unwrap().push("assistant".into());
+        Ok(())
+    }
+    async fn on_tool_calls_planned(
+        &self,
+        calls: &[(ToolCallId, String, serde_json::Value)],
+    ) -> Result<(), RunFailureReason> {
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("planned:{}", calls.len()));
+        Ok(())
+    }
+    async fn on_tool_results(&self, results: &[ToolResultPayload]) -> Result<(), RunFailureReason> {
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("results:{}", results.len()));
+        Ok(())
+    }
+    async fn on_turn_completed(
+        &self,
+        turn: u32,
+        _finish_reason: FinishReason,
+    ) -> Result<(), RunFailureReason> {
+        self.log
+            .lock()
+            .unwrap()
+            .push(format!("turn_completed:{turn}"));
+        Ok(())
+    }
+}
+
+async fn drive_with_hooks(
+    provider_scripts: Vec<ScriptedResponse>,
+    tools: Vec<Arc<dyn Tool>>,
+    hooks: Arc<dyn RunHooks>,
+    cancel_grace: Duration,
+    cancel: CancellationToken,
+) -> (LoopOutcome, Arc<FakeProvider>) {
+    let provider = Arc::new(FakeProvider::new(caps()));
+    for script in provider_scripts {
+        match script {
+            ScriptedResponse::Events(events) => provider.push_events(events),
+            ScriptedResponse::EventsThenHang(events) => provider.push_events_then_hang(events),
+            ScriptedResponse::EventsThenError(events, error) => {
+                provider.push_events_then_error(events, error)
+            }
+            ScriptedResponse::Error(error) => provider.push_error(error),
+            ScriptedResponse::Hang => provider.push_hang(),
+        }
+    }
+    let (events_tx, _events_rx) = mpsc::channel(1024);
+    let params = LoopParams {
+        session_id: SessionId::from("s1"),
+        branch_id: BranchId::from("b1"),
+        run_id: RunId::from("r1"),
+        provider: provider.clone(),
+        token_counter: Arc::new(FakeTokenCounter::fixed(1_000)),
+        credentials: Arc::new(FakeCredentialProvider::default()),
+        tools,
+        model: ModelId::from("test-model"),
+        reasoning: ReasoningLevel::Off,
+        generation: GenerationOptions::default(),
+        capabilities: caps(),
+        system_prompt: String::new(),
+        history: vec![Message::User {
+            blocks: vec![ContentBlock::Text { text: "q".into() }],
+        }],
+        provider_options: serde_json::Value::Null,
+        budget: BudgetPolicy::default(),
+        events: events_tx,
+        cancel,
+        max_turns: Some(10),
+        hooks,
+        cancel_grace,
+    };
+    let outcome = run_agent_loop(params).await;
+    (outcome, provider)
+}
+
+#[tokio::test]
+async fn hooks_called_in_persistence_order() {
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hooks = Arc::new(RecordingHooks { log: log.clone() });
+    let (outcome, provider) = drive_with_hooks(
+        vec![
+            ScriptedResponse::Events(tool_call_events(&[
+                ("c1", "echo", "{\"x\":1}"),
+                ("c2", "echo", "{\"y\":2}"),
+            ])),
+            ScriptedResponse::Events(text_events("完成")),
+        ],
+        vec![Arc::new(ScriptedTool::echo("echo"))],
+        hooks,
+        Duration::from_secs(30),
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(matches!(outcome, LoopOutcome::Completed { .. }));
+    assert_eq!(provider.requests().len(), 2);
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![
+            "turn_started:1",
+            "assistant",
+            "turn_completed:1",
+            "planned:2",
+            "results:2",
+            "turn_started:2",
+            "assistant",
+            "turn_completed:2",
+        ]
+    );
+}
+
+struct FailingPlannedHooks;
+
+#[async_trait::async_trait]
+impl RunHooks for FailingPlannedHooks {
+    async fn on_tool_calls_planned(
+        &self,
+        _calls: &[(ToolCallId, String, serde_json::Value)],
+    ) -> Result<(), RunFailureReason> {
+        Err(RunFailureReason::Internal)
+    }
+}
+
+#[tokio::test]
+async fn hook_failure_on_planned_skips_execution() {
+    let executed: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let executed_for_tool = executed.clone();
+    let tool = ScriptedTool::with_behavior("echo", move |_call, _ctx| {
+        let executed_for_tool = executed_for_tool.clone();
+        Box::pin(async move {
+            executed_for_tool.lock().unwrap().push("ran".into());
+            Ok(kaynine_core::tool::ToolOutput {
+                is_error: false,
+                text: "ok".into(),
+            })
+        })
+    });
+    let (outcome, provider) = drive_with_hooks(
+        vec![ScriptedResponse::Events(tool_call_events(&[(
+            "c1", "echo", "{}",
+        )]))],
+        vec![Arc::new(tool)],
+        Arc::new(FailingPlannedHooks),
+        Duration::from_secs(30),
+        CancellationToken::new(),
+    )
+    .await;
+    match &outcome {
+        LoopOutcome::Failed {
+            reason: RunFailureReason::Internal,
+            ..
+        } => {}
+        other => panic!("expected failed internal, got {other:?}"),
+    }
+    assert_eq!(provider.requests().len(), 1);
+    assert!(executed.lock().unwrap().is_empty());
+}
+
+struct FailingAssistantHooks;
+
+#[async_trait::async_trait]
+impl RunHooks for FailingAssistantHooks {
+    async fn on_assistant_message(&self, _message: &Message) -> Result<(), RunFailureReason> {
+        Err(RunFailureReason::Internal)
+    }
+}
+
+#[tokio::test]
+async fn hook_failure_on_assistant_message_fails_run() {
+    let (outcome, _provider) = drive_with_hooks(
+        vec![ScriptedResponse::Events(text_events("答案"))],
+        vec![],
+        Arc::new(FailingAssistantHooks),
+        Duration::from_secs(30),
+        CancellationToken::new(),
+    )
+    .await;
+    match &outcome {
+        LoopOutcome::Failed {
+            reason: RunFailureReason::Internal,
+            messages,
+        } => assert!(messages.is_empty()),
+        other => panic!("expected failed internal, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn uncooperative_tool_hits_cancel_grace_in_doubt() {
+    let provider = Arc::new(FakeProvider::new(caps()));
+    provider.push_events(tool_call_events(&[("c1", "stuck", "{}")]));
+    let (events_tx, _events_rx) = mpsc::channel(1024);
+    let cancel = CancellationToken::new();
+    let cancel_for_task = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancel_for_task.cancel();
+    });
+    let stuck = ScriptedTool::with_behavior("stuck", move |_call, _ctx| {
+        Box::pin(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        })
+    });
+    let params = LoopParams {
+        session_id: SessionId::from("s1"),
+        branch_id: BranchId::from("b1"),
+        run_id: RunId::from("r1"),
+        provider: provider.clone(),
+        token_counter: Arc::new(FakeTokenCounter::fixed(1_000)),
+        credentials: Arc::new(FakeCredentialProvider::default()),
+        tools: vec![Arc::new(stuck)],
+        model: ModelId::from("test-model"),
+        reasoning: ReasoningLevel::Off,
+        generation: GenerationOptions::default(),
+        capabilities: caps(),
+        system_prompt: String::new(),
+        history: vec![Message::User {
+            blocks: vec![ContentBlock::Text { text: "q".into() }],
+        }],
+        provider_options: serde_json::Value::Null,
+        budget: BudgetPolicy::default(),
+        events: events_tx,
+        cancel: cancel.clone(),
+        max_turns: Some(10),
+        hooks: Arc::new(NoopHooks),
+        cancel_grace: Duration::from_millis(100),
+    };
+    let started = std::time::Instant::now();
+    let outcome = run_agent_loop(params).await;
+    assert!(started.elapsed() < Duration::from_secs(2));
+    match &outcome {
+        LoopOutcome::Cancelled { messages } => {
+            let results = match messages.last() {
+                Some(Message::ToolResult { results }) => results,
+                other => panic!("expected tool result message, got {other:?}"),
+            };
+            assert_eq!(results.len(), 1);
+            assert!(results[0].is_error);
+            assert!(results[0].text.contains("不得假定可以安全重试"));
+        }
+        other => panic!("expected cancelled, got {other:?}"),
+    }
 }
