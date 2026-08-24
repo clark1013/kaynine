@@ -1,5 +1,9 @@
 use crate::error::{CredentialError, ProviderError, ToolError};
 use crate::ids::{ModelId, ProviderId};
+use crate::policy::{
+    ApprovalDecision, ApprovalHandler, ApprovalRequest, Decision, Policy, PolicyRequest,
+    SteerSource,
+};
 use crate::provider::{
     CredentialProvider, CredentialRequest, Credentials, ModelCapabilities, ModelProvider,
     ModelRequest, ProviderEvent, ProviderStream, TokenCounter, TokenMeasurement,
@@ -237,6 +241,12 @@ impl ScriptedTool {
         })
     }
 
+    pub fn parallel_sleepy(name: &str, duration: std::time::Duration) -> Self {
+        let mut tool = Self::cancel_aware_sleep(name, duration);
+        tool.spec.concurrency = Concurrency::ParallelSafe;
+        tool
+    }
+
     pub fn with_behavior<F>(name: &str, behavior: F) -> Self
     where
         F: Fn(
@@ -284,6 +294,92 @@ impl Tool for ScriptedTool {
         context: ToolExecutionContext,
     ) -> Result<ToolOutput, ToolError> {
         (self.behavior)(call, context).await
+    }
+}
+
+/// Policy that pops scripted decisions per evaluate; empty queue → Allow.
+pub struct ScriptedPolicy {
+    pub decisions: Mutex<VecDeque<Decision>>,
+}
+
+impl ScriptedPolicy {
+    pub fn allow() -> Self {
+        Self {
+            decisions: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    pub fn deny(reason: &str) -> Self {
+        Self {
+            decisions: Mutex::new(VecDeque::from(vec![Decision::Deny {
+                reason: reason.into(),
+            }])),
+        }
+    }
+
+    pub fn ask() -> Self {
+        Self {
+            decisions: Mutex::new(VecDeque::from(vec![Decision::Ask])),
+        }
+    }
+}
+
+#[async_trait]
+impl Policy for ScriptedPolicy {
+    async fn evaluate(
+        &self,
+        _request: PolicyRequest,
+    ) -> Result<Decision, crate::error::PolicyError> {
+        Ok(self
+            .decisions
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(Decision::Allow))
+    }
+}
+
+/// Approval handler returning a fixed decision; optionally cancel-aware
+/// (waits for cancellation instead of resolving immediately).
+pub struct ScriptedApproval {
+    pub decision: ApprovalDecision,
+    pub wait_cancel_aware: bool,
+}
+
+#[async_trait]
+impl ApprovalHandler for ScriptedApproval {
+    async fn wait(&self, _request: ApprovalRequest, cancel: CancellationToken) -> ApprovalDecision {
+        if self.wait_cancel_aware {
+            // Simulates a handler that blocks on a human decision and is
+            // aborted by run cancellation.
+            cancel.cancelled().await;
+            ApprovalDecision::Denied {
+                reason: "工具在执行前被取消".into(),
+            }
+        } else {
+            self.decision.clone()
+        }
+    }
+}
+
+/// Steer source whose pending() drains the queue in order.
+#[derive(Default)]
+pub struct QueueSteerSource {
+    pub queue: Mutex<Vec<String>>,
+}
+
+impl QueueSteerSource {
+    pub fn new(items: Vec<String>) -> Self {
+        Self {
+            queue: Mutex::new(items),
+        }
+    }
+}
+
+#[async_trait]
+impl SteerSource for QueueSteerSource {
+    async fn pending(&self) -> Vec<String> {
+        std::mem::take(self.queue.lock().unwrap().as_mut())
     }
 }
 
