@@ -112,7 +112,7 @@ async fn anthropic_request_body_structure() {
             "model": "claude-sonnet-4-5",
             "system": "be helpful",
             "stream": true,
-            "max_tokens": 8192,
+            "max_tokens": 33792,
             "thinking": {"type": "enabled", "budget_tokens": 32768},
             "anthropic_beta": "tools-2024",
             "tools": [{"name": "get_weather", "input_schema": {"type": "object"}}],
@@ -135,6 +135,32 @@ async fn anthropic_request_body_structure() {
 
     let events = collect_stream(&provider, request).await.unwrap();
     assert!(events.contains(&ProviderEvent::ResponseStarted));
+}
+
+#[tokio::test]
+async fn anthropic_thinking_budget_raises_max_tokens() {
+    let provider = AnthropicProvider::new("http://127.0.0.1:1").unwrap();
+    // Default max (8192) + High reasoning (budget 32768): the budget cannot
+    // fit under max_tokens, so max is raised to budget + 1024 rather than
+    // shrinking the budget.
+    let body = provider.serialize_request(&sample_request()).unwrap();
+    assert_eq!(body["max_tokens"], json!(33_792));
+    assert_eq!(body["thinking"]["budget_tokens"], json!(32_768));
+
+    // Budget already fits: max_tokens untouched.
+    let mut request = sample_request();
+    request.generation.max_output_tokens = Some(64_000);
+    let body = provider.serialize_request(&request).unwrap();
+    assert_eq!(body["max_tokens"], json!(64_000));
+    assert_eq!(body["thinking"]["budget_tokens"], json!(32_768));
+
+    // Explicit small max below the budget: raised to budget + 1024.
+    let mut request = sample_request();
+    request.generation.max_output_tokens = Some(1_024);
+    request.reasoning = ReasoningLevel::Low;
+    let body = provider.serialize_request(&request).unwrap();
+    assert_eq!(body["max_tokens"], json!(2_048 + 1_024));
+    assert_eq!(body["thinking"]["budget_tokens"], json!(2_048));
 }
 
 #[tokio::test]
@@ -226,7 +252,9 @@ async fn anthropic_text_stream_mapping() {
         .collect();
     assert_eq!(text, "Hello");
     assert!(events.contains(&ProviderEvent::UsageUpdated(Usage {
-        input_tokens: 0,
+        // message_delta carries only output tokens; the input count seen at
+        // message_start must be preserved.
+        input_tokens: 12,
         output_tokens: 4,
         cached_input_tokens: None,
     })));
@@ -366,6 +394,38 @@ async fn anthropic_count_tokens_falls_back_to_heuristic() {
     assert_eq!(m.source, TokenMeasurementSource::Heuristic);
     assert_eq!(m.safety_margin_tokens, m.input_tokens / 8);
     assert!(m.input_tokens > 0);
+}
+
+#[tokio::test]
+async fn anthropic_count_tokens_cancel_propagates() {
+    let server = MockServer::start().await;
+    let provider = AnthropicProvider::new(&server.uri()).unwrap();
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+
+    let err = provider
+        .count_input(&sample_request(), &creds(), cancel)
+        .await
+        .unwrap_err();
+    assert_eq!(err, ProviderError::Cancelled);
+}
+
+#[tokio::test]
+async fn anthropic_count_tokens_auth_error_propagates() {
+    let server = MockServer::start().await;
+    let provider = AnthropicProvider::new(&server.uri()).unwrap();
+
+    Mock::given(method("POST"))
+        .and(path("/v1/messages/count_tokens"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+
+    let err = provider
+        .count_input(&sample_request(), &creds(), CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert_eq!(err, ProviderError::Auth);
 }
 
 #[tokio::test]

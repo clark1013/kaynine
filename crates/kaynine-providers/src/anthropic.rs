@@ -164,6 +164,11 @@ impl AnthropicProvider {
             body["tools"] = Value::Array(request.tools.iter().map(serialize_tool).collect());
         }
 
+        let mut max_tokens = request
+            .generation
+            .max_output_tokens
+            .unwrap_or(DEFAULT_MAX_TOKENS);
+
         if request.reasoning != ReasoningLevel::Off {
             let budget = match request.reasoning {
                 ReasoningLevel::Low => 2048u64,
@@ -171,6 +176,14 @@ impl AnthropicProvider {
                 ReasoningLevel::High => 32_768,
                 ReasoningLevel::Off => unreachable!(),
             };
+            // The Messages API requires budget_tokens >= 1024 and
+            // budget_tokens < max_tokens. When the requested budget does not
+            // fit under max_tokens, raise max_tokens rather than shrink the
+            // budget (reasoning intent is preserved).
+            if budget >= max_tokens {
+                max_tokens = budget + 1024;
+            }
+            body["max_tokens"] = json!(max_tokens);
             body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
         }
 
@@ -217,6 +230,10 @@ fn serialize_tool(tool: &ToolSpec) -> Value {
 struct StreamState {
     /// Stop reason from the last `message_delta`; consumed by `message_stop`.
     stop_reason: Option<String>,
+    /// Input tokens reported by `message_start`; `message_delta` carries only
+    /// output tokens, so the final UsageUpdated must replay them.
+    input_tokens: Option<u64>,
+    cached_input_tokens: Option<u64>,
 }
 
 fn map_stop_reason(reason: &str) -> FinishReason {
@@ -244,10 +261,14 @@ fn map_event(
                 .pointer("/message/usage/input_tokens")
                 .and_then(Value::as_u64)
             {
+                state.input_tokens = Some(input);
+                state.cached_input_tokens = data
+                    .pointer("/message/usage/cache_read_input_tokens")
+                    .and_then(Value::as_u64);
                 events.push(ProviderEvent::UsageUpdated(Usage {
                     input_tokens: input,
                     output_tokens: 0,
-                    cached_input_tokens: None,
+                    cached_input_tokens: state.cached_input_tokens,
                 }));
             }
             Ok(events)
@@ -315,9 +336,9 @@ fn map_event(
             }
             if let Some(output) = data.pointer("/usage/output_tokens").and_then(Value::as_u64) {
                 return Ok(vec![ProviderEvent::UsageUpdated(Usage {
-                    input_tokens: 0,
+                    input_tokens: state.input_tokens.unwrap_or(0),
                     output_tokens: output,
-                    cached_input_tokens: None,
+                    cached_input_tokens: state.cached_input_tokens,
                 })]);
             }
             Ok(Vec::new())
@@ -443,7 +464,7 @@ impl TokenCounter for AnthropicProvider {
                     safety_margin_tokens: 0,
                 })
             }
-            Err(_) => {
+            Err(e) if is_count_tokens_fallback(&e) => {
                 let estimate = heuristic_tokens(request);
                 Ok(TokenMeasurement {
                     input_tokens: estimate,
@@ -451,7 +472,19 @@ impl TokenCounter for AnthropicProvider {
                     safety_margin_tokens: estimate / 8,
                 })
             }
+            Err(e) => Err(e),
         }
+    }
+}
+
+/// Only transient failures (network, rate limit, 5xx server errors) fall back
+/// to the heuristic; cancellation and auth failures must propagate.
+fn is_count_tokens_fallback(error: &ProviderError) -> bool {
+    match error {
+        ProviderError::Network(_) | ProviderError::RateLimit => true,
+        // 5xx responses normalize to Unknown("server error {status}: ...").
+        ProviderError::Unknown(msg) => msg.starts_with("server error"),
+        _ => false,
     }
 }
 
