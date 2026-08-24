@@ -915,7 +915,9 @@ async fn steer_mid_run_injection() {
             provider.clone(),
             vec![Arc::new(ScriptedTool::cancel_aware_sleep(
                 "slow",
-                Duration::from_millis(300),
+                // Long enough that the run stays in flight (and the steer
+                // window stays open) even under heavy parallel test load.
+                Duration::from_millis(1500),
             ))],
         ))
         .await
