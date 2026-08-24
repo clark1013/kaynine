@@ -7,5 +7,6 @@ pub mod event;
 pub mod ids;
 pub mod message;
 pub mod provider;
+pub mod store;
 pub mod testing;
 pub mod tool;
