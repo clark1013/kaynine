@@ -1,3 +1,4 @@
+pub mod anthropic;
 pub mod catalog;
 pub mod http;
 pub mod openai;
