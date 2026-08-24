@@ -29,8 +29,13 @@ fn caps() -> ModelCapabilities {
 fn text_events(text: &str) -> Vec<ProviderEvent> {
     vec![
         ProviderEvent::ResponseStarted,
-        ProviderEvent::TextDelta { block: 0, text: text.into() },
-        ProviderEvent::ResponseCompleted { finish_reason: FinishReason::Stop },
+        ProviderEvent::TextDelta {
+            block: 0,
+            text: text.into(),
+        },
+        ProviderEvent::ResponseCompleted {
+            finish_reason: FinishReason::Stop,
+        },
     ]
 }
 
@@ -47,7 +52,9 @@ fn tool_call_events(calls: &[(&str, &str, &str)]) -> Vec<ProviderEvent> {
             json: (*args).into(),
         });
     }
-    events.push(ProviderEvent::ResponseCompleted { finish_reason: FinishReason::Stop });
+    events.push(ProviderEvent::ResponseCompleted {
+        finish_reason: FinishReason::Stop,
+    });
     events
 }
 
@@ -55,7 +62,11 @@ async fn drive(
     provider_scripts: Vec<ScriptedResponse>,
     tools: Vec<Arc<dyn Tool>>,
     history: Vec<Message>,
-) -> (LoopOutcome, Arc<FakeProvider>, Vec<EventEnvelope<RealtimeEvent>>) {
+) -> (
+    LoopOutcome,
+    Arc<FakeProvider>,
+    Vec<EventEnvelope<RealtimeEvent>>,
+) {
     let provider = Arc::new(FakeProvider::new(caps()));
     for script in provider_scripts {
         match script {
@@ -134,7 +145,13 @@ async fn single_turn_completes_without_tools() {
         .collect();
     assert_eq!(
         kinds,
-        vec!["run_started", "turn_started", "text_delta", "turn_completed", "run_completed"]
+        vec![
+            "run_started",
+            "turn_started",
+            "text_delta",
+            "turn_completed",
+            "run_completed"
+        ]
     );
     for (i, env) in events.iter().enumerate() {
         assert_eq!(env.run_seq, Some(i as u64 + 1));
@@ -154,7 +171,9 @@ async fn multi_turn_tool_flow_appends_results_in_call_order() {
         ],
         vec![Arc::new(ScriptedTool::echo("echo"))],
         vec![Message::User {
-            blocks: vec![ContentBlock::Text { text: "跑工具".into() }],
+            blocks: vec![ContentBlock::Text {
+                text: "跑工具".into(),
+            }],
         }],
     )
     .await;
@@ -188,8 +207,13 @@ async fn truncated_text_persists_as_truncated_assistant() {
     let (outcome, _provider, _events) = drive(
         vec![ScriptedResponse::Events(vec![
             ProviderEvent::ResponseStarted,
-            ProviderEvent::TextDelta { block: 0, text: "半截".into() },
-            ProviderEvent::ResponseCompleted { finish_reason: FinishReason::Length },
+            ProviderEvent::TextDelta {
+                block: 0,
+                text: "半截".into(),
+            },
+            ProviderEvent::ResponseCompleted {
+                finish_reason: FinishReason::Length,
+            },
         ])],
         vec![],
         vec![Message::User {
@@ -199,8 +223,14 @@ async fn truncated_text_persists_as_truncated_assistant() {
     .await;
     match &outcome {
         LoopOutcome::Completed { messages } => {
-            assert!(matches!(&messages[0],
-                Message::Assistant { finish_reason: FinishReason::Length, truncated: true, .. }));
+            assert!(matches!(
+                &messages[0],
+                Message::Assistant {
+                    finish_reason: FinishReason::Length,
+                    truncated: true,
+                    ..
+                }
+            ));
         }
         other => panic!("expected completed, got {other:?}"),
     }
@@ -211,9 +241,18 @@ async fn invalid_tool_arguments_fail_run_without_execution() {
     let (outcome, provider, _events) = drive(
         vec![ScriptedResponse::Events(vec![
             ProviderEvent::ResponseStarted,
-            ProviderEvent::ToolCallStarted { block: 0, id: "c1".into(), name: "echo".into() },
-            ProviderEvent::ToolCallArgumentsDelta { block: 0, json: "{\"broken".into() },
-            ProviderEvent::ResponseCompleted { finish_reason: FinishReason::Stop },
+            ProviderEvent::ToolCallStarted {
+                block: 0,
+                id: "c1".into(),
+                name: "echo".into(),
+            },
+            ProviderEvent::ToolCallArgumentsDelta {
+                block: 0,
+                json: "{\"broken".into(),
+            },
+            ProviderEvent::ResponseCompleted {
+                finish_reason: FinishReason::Stop,
+            },
         ])],
         vec![Arc::new(ScriptedTool::echo("echo"))],
         vec![Message::User {
@@ -223,7 +262,10 @@ async fn invalid_tool_arguments_fail_run_without_execution() {
     .await;
     match &outcome {
         LoopOutcome::Failed { reason, .. } => {
-            assert!(matches!(reason, RunFailureReason::Provider(ProviderError::Protocol(_))))
+            assert!(matches!(
+                reason,
+                RunFailureReason::Provider(ProviderError::Protocol(_))
+            ))
         }
         other => panic!("expected failed, got {other:?}"),
     }
@@ -233,7 +275,9 @@ async fn invalid_tool_arguments_fail_run_without_execution() {
 #[tokio::test]
 async fn provider_error_before_semantic_output_fails_without_retry() {
     let (outcome, provider, _events) = drive(
-        vec![ScriptedResponse::Error(ProviderError::Network("down".into()))],
+        vec![ScriptedResponse::Error(ProviderError::Network(
+            "down".into(),
+        ))],
         vec![],
         vec![Message::User {
             blocks: vec![ContentBlock::Text { text: "q".into() }],
@@ -242,7 +286,10 @@ async fn provider_error_before_semantic_output_fails_without_retry() {
     .await;
     assert!(matches!(
         &outcome,
-        LoopOutcome::Failed { reason: RunFailureReason::Provider(ProviderError::Network(_)), .. }
+        LoopOutcome::Failed {
+            reason: RunFailureReason::Provider(ProviderError::Network(_)),
+            ..
+        }
     ));
     assert_eq!(provider.requests().len(), 1);
 }
@@ -253,7 +300,10 @@ async fn provider_error_after_semantic_output_fails_without_retry() {
         vec![ScriptedResponse::EventsThenError(
             vec![
                 ProviderEvent::ResponseStarted,
-                ProviderEvent::TextDelta { block: 0, text: "部分".into() },
+                ProviderEvent::TextDelta {
+                    block: 0,
+                    text: "部分".into(),
+                },
             ],
             ProviderError::Network("mid-stream drop".into()),
         )],
@@ -272,7 +322,10 @@ async fn cancel_during_stream_discards_partial_text() {
     let provider = Arc::new(FakeProvider::new(caps()));
     provider.push_events_then_hang(vec![
         ProviderEvent::ResponseStarted,
-        ProviderEvent::TextDelta { block: 0, text: "流式中".into() },
+        ProviderEvent::TextDelta {
+            block: 0,
+            text: "流式中".into(),
+        },
     ]);
     let (events_tx, mut events_rx) = mpsc::channel(1024);
     let cancel = CancellationToken::new();
@@ -336,7 +389,10 @@ async fn cancel_during_tool_batch_synthesizes_results_in_call_order() {
         token_counter: Arc::new(FakeTokenCounter::fixed(1_000)),
         credentials: Arc::new(FakeCredentialProvider::default()),
         tools: vec![
-            Arc::new(ScriptedTool::cancel_aware_sleep("slow", Duration::from_secs(30))),
+            Arc::new(ScriptedTool::cancel_aware_sleep(
+                "slow",
+                Duration::from_secs(30),
+            )),
             Arc::new(ScriptedTool::echo("echo")),
         ],
         model: ModelId::from("test-model"),
@@ -402,7 +458,10 @@ async fn budget_exceeded_fails_before_provider_call() {
     let outcome = run_agent_loop(params).await;
     match &outcome {
         LoopOutcome::Failed { reason, .. } => {
-            assert!(matches!(reason, RunFailureReason::ContextBudgetExceeded { .. }))
+            assert!(matches!(
+                reason,
+                RunFailureReason::ContextBudgetExceeded { .. }
+            ))
         }
         other => panic!("expected failed, got {other:?}"),
     }
@@ -445,7 +504,9 @@ async fn capability_mismatch_fails_before_any_request() {
     let outcome = run_agent_loop(params).await;
     match &outcome {
         LoopOutcome::Failed { reason, .. } => {
-            assert!(matches!(reason, RunFailureReason::ModelCapabilityMismatch { requirement, .. } if requirement == "tools"))
+            assert!(
+                matches!(reason, RunFailureReason::ModelCapabilityMismatch { requirement, .. } if requirement == "tools")
+            )
         }
         other => panic!("expected failed, got {other:?}"),
     }
@@ -557,6 +618,12 @@ async fn dangling_tool_call_in_history_fails_before_provider_call() {
         max_turns: Some(10),
     };
     let outcome = run_agent_loop(params).await;
-    assert!(matches!(&outcome, LoopOutcome::Failed { reason: RunFailureReason::Internal, .. }));
+    assert!(matches!(
+        &outcome,
+        LoopOutcome::Failed {
+            reason: RunFailureReason::Internal,
+            ..
+        }
+    ));
     assert!(provider.requests().is_empty());
 }

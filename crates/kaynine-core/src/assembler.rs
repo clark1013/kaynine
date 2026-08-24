@@ -36,7 +36,11 @@ enum OpenKind {
     None,
     Text,
     Reasoning,
-    ToolCall { id: String, name: String, json: String },
+    ToolCall {
+        id: String,
+        name: String,
+        json: String,
+    },
 }
 
 #[derive(Debug)]
@@ -108,7 +112,9 @@ impl ResponseAssembler {
                 match self.slot(block)? {
                     Slot::Current => match &mut self.open_kind {
                         OpenKind::Reasoning => {
-                            if let Some(ContentBlock::Reasoning { text: t, .. }) = self.blocks.last_mut() {
+                            if let Some(ContentBlock::Reasoning { text: t, .. }) =
+                                self.blocks.last_mut()
+                            {
                                 t.push_str(&text);
                             }
                             Ok(())
@@ -119,7 +125,10 @@ impl ResponseAssembler {
                         self.close_open_block()?;
                         self.open_index = Some(block);
                         self.open_kind = OpenKind::Reasoning;
-                        self.blocks.push(ContentBlock::Reasoning { text, provider_state: None });
+                        self.blocks.push(ContentBlock::Reasoning {
+                            text,
+                            provider_state: None,
+                        });
                         Ok(())
                     }
                 }
@@ -131,7 +140,11 @@ impl ResponseAssembler {
                     Slot::New => {
                         self.close_open_block()?;
                         self.open_index = Some(block);
-                        self.open_kind = OpenKind::ToolCall { id, name, json: String::new() };
+                        self.open_kind = OpenKind::ToolCall {
+                            id,
+                            name,
+                            json: String::new(),
+                        };
                         Ok(())
                     }
                 }
@@ -171,7 +184,9 @@ impl ResponseAssembler {
             return Assembled::Invalid { error };
         }
         let Some(finish_reason) = self.finish_reason else {
-            return Assembled::Invalid { error: AssemblyError::EndedWithoutCompletion };
+            return Assembled::Invalid {
+                error: AssemblyError::EndedWithoutCompletion,
+            };
         };
         let has_tool_call = self
             .blocks
@@ -181,7 +196,10 @@ impl ResponseAssembler {
             FinishReason::Length if has_tool_call => Assembled::Invalid {
                 error: AssemblyError::TruncatedWithToolCalls,
             },
-            FinishReason::Length => Assembled::Truncated { blocks: self.blocks, usage: self.usage },
+            FinishReason::Length => Assembled::Truncated {
+                blocks: self.blocks,
+                usage: self.usage,
+            },
             reason => Assembled::Complete {
                 blocks: self.blocks,
                 usage: self.usage,
@@ -214,9 +232,11 @@ impl ResponseAssembler {
             let arguments = if json.trim().is_empty() {
                 serde_json::Value::Object(Default::default())
             } else {
-                serde_json::from_str(&json).map_err(|_| AssemblyError::InvalidToolCallArguments {
-                    block: index.expect("open_index set while ToolCall open"),
-                    raw: json,
+                serde_json::from_str(&json).map_err(|_| {
+                    AssemblyError::InvalidToolCallArguments {
+                        block: index.expect("open_index set while ToolCall open"),
+                        raw: json,
+                    }
                 })?
             };
             self.blocks.push(ContentBlock::ToolCall {
@@ -247,22 +267,57 @@ mod tests {
     fn assembles_text_reasoning_and_tool_call_in_order() {
         let a = assembler_with(vec![
             ProviderEvent::ResponseStarted,
-            ProviderEvent::TextDelta { block: 0, text: "你好".into() },
-            ProviderEvent::ReasoningDelta { block: 1, text: "think".into() },
-            ProviderEvent::ToolCallStarted { block: 2, id: "c1".into(), name: "read".into() },
-            ProviderEvent::ToolCallArgumentsDelta { block: 2, json: "{\"path\":".into() },
-            ProviderEvent::ToolCallArgumentsDelta { block: 2, json: "\"/a\"}".into() },
-            ProviderEvent::UsageUpdated(Usage { input_tokens: 10, output_tokens: 5, cached_input_tokens: None }),
-            ProviderEvent::ResponseCompleted { finish_reason: FinishReason::Stop },
+            ProviderEvent::TextDelta {
+                block: 0,
+                text: "你好".into(),
+            },
+            ProviderEvent::ReasoningDelta {
+                block: 1,
+                text: "think".into(),
+            },
+            ProviderEvent::ToolCallStarted {
+                block: 2,
+                id: "c1".into(),
+                name: "read".into(),
+            },
+            ProviderEvent::ToolCallArgumentsDelta {
+                block: 2,
+                json: "{\"path\":".into(),
+            },
+            ProviderEvent::ToolCallArgumentsDelta {
+                block: 2,
+                json: "\"/a\"}".into(),
+            },
+            ProviderEvent::UsageUpdated(Usage {
+                input_tokens: 10,
+                output_tokens: 5,
+                cached_input_tokens: None,
+            }),
+            ProviderEvent::ResponseCompleted {
+                finish_reason: FinishReason::Stop,
+            },
         ]);
         match a.finalize() {
-            Assembled::Complete { blocks, usage, finish_reason } => {
+            Assembled::Complete {
+                blocks,
+                usage,
+                finish_reason,
+            } => {
                 assert_eq!(finish_reason, FinishReason::Stop);
                 assert_eq!(usage.unwrap().input_tokens, 10);
                 assert_eq!(blocks.len(), 3);
-                assert_eq!(blocks[0], ContentBlock::Text { text: "你好".into() });
+                assert_eq!(
+                    blocks[0],
+                    ContentBlock::Text {
+                        text: "你好".into()
+                    }
+                );
                 match &blocks[2] {
-                    ContentBlock::ToolCall { id, name, arguments } => {
+                    ContentBlock::ToolCall {
+                        id,
+                        name,
+                        arguments,
+                    } => {
                         assert_eq!(id, &ToolCallId::from("c1"));
                         assert_eq!(name, "read");
                         assert_eq!(arguments, &serde_json::json!({"path": "/a"}));
@@ -278,7 +333,10 @@ mod tests {
     fn delta_before_start_is_rejected() {
         let mut a = ResponseAssembler::new();
         let err = a
-            .push(ProviderEvent::TextDelta { block: 0, text: "x".into() })
+            .push(ProviderEvent::TextDelta {
+                block: 0,
+                text: "x".into(),
+            })
             .unwrap_err();
         assert!(matches!(err, AssemblyError::EventBeforeStart));
     }
@@ -297,10 +355,16 @@ mod tests {
     fn event_after_completed_is_rejected() {
         let mut a = assembler_with(vec![
             ProviderEvent::ResponseStarted,
-            ProviderEvent::ResponseCompleted { finish_reason: FinishReason::Stop },
+            ProviderEvent::ResponseCompleted {
+                finish_reason: FinishReason::Stop,
+            },
         ]);
         assert!(matches!(
-            a.push(ProviderEvent::TextDelta { block: 0, text: "x".into() }).unwrap_err(),
+            a.push(ProviderEvent::TextDelta {
+                block: 0,
+                text: "x".into()
+            })
+            .unwrap_err(),
             AssemblyError::EventAfterCompleted
         ));
     }
@@ -309,10 +373,17 @@ mod tests {
     fn delta_for_lower_block_index_is_rejected() {
         let mut a = assembler_with(vec![
             ProviderEvent::ResponseStarted,
-            ProviderEvent::TextDelta { block: 1, text: "a".into() },
+            ProviderEvent::TextDelta {
+                block: 1,
+                text: "a".into(),
+            },
         ]);
         assert!(matches!(
-            a.push(ProviderEvent::TextDelta { block: 0, text: "b".into() }).unwrap_err(),
+            a.push(ProviderEvent::TextDelta {
+                block: 0,
+                text: "b".into()
+            })
+            .unwrap_err(),
             AssemblyError::InvalidBlockReference { block: 0 }
         ));
     }
@@ -321,10 +392,17 @@ mod tests {
     fn same_block_with_different_kind_is_rejected() {
         let mut a = assembler_with(vec![
             ProviderEvent::ResponseStarted,
-            ProviderEvent::TextDelta { block: 0, text: "a".into() },
+            ProviderEvent::TextDelta {
+                block: 0,
+                text: "a".into(),
+            },
         ]);
         assert!(matches!(
-            a.push(ProviderEvent::ReasoningDelta { block: 0, text: "b".into() }).unwrap_err(),
+            a.push(ProviderEvent::ReasoningDelta {
+                block: 0,
+                text: "b".into()
+            })
+            .unwrap_err(),
             AssemblyError::BlockKindMismatch { block: 0 }
         ));
     }
@@ -334,15 +412,27 @@ mod tests {
         let mut a = ResponseAssembler::new();
         for e in [
             ProviderEvent::ResponseStarted,
-            ProviderEvent::ToolCallStarted { block: 0, id: "c1".into(), name: "t".into() },
-            ProviderEvent::ToolCallArgumentsDelta { block: 0, json: "{\"broken".into() },
-            ProviderEvent::ResponseCompleted { finish_reason: FinishReason::Stop },
+            ProviderEvent::ToolCallStarted {
+                block: 0,
+                id: "c1".into(),
+                name: "t".into(),
+            },
+            ProviderEvent::ToolCallArgumentsDelta {
+                block: 0,
+                json: "{\"broken".into(),
+            },
+            ProviderEvent::ResponseCompleted {
+                finish_reason: FinishReason::Stop,
+            },
         ] {
             let _ = a.push(e);
         }
         match a.finalize() {
             Assembled::Invalid { error } => {
-                assert!(matches!(error, AssemblyError::InvalidToolCallArguments { block: 0, .. }))
+                assert!(matches!(
+                    error,
+                    AssemblyError::InvalidToolCallArguments { block: 0, .. }
+                ))
             }
             other => panic!("expected invalid, got {other:?}"),
         }
@@ -352,8 +442,14 @@ mod tests {
     fn tool_call_without_argument_deltas_uses_empty_object() {
         let a = assembler_with(vec![
             ProviderEvent::ResponseStarted,
-            ProviderEvent::ToolCallStarted { block: 0, id: "c1".into(), name: "t".into() },
-            ProviderEvent::ResponseCompleted { finish_reason: FinishReason::Stop },
+            ProviderEvent::ToolCallStarted {
+                block: 0,
+                id: "c1".into(),
+                name: "t".into(),
+            },
+            ProviderEvent::ResponseCompleted {
+                finish_reason: FinishReason::Stop,
+            },
         ]);
         match a.finalize() {
             Assembled::Complete { blocks, .. } => match &blocks[0] {
@@ -370,8 +466,13 @@ mod tests {
     fn length_with_closed_text_blocks_is_truncated() {
         let a = assembler_with(vec![
             ProviderEvent::ResponseStarted,
-            ProviderEvent::TextDelta { block: 0, text: "partial answer".into() },
-            ProviderEvent::ResponseCompleted { finish_reason: FinishReason::Length },
+            ProviderEvent::TextDelta {
+                block: 0,
+                text: "partial answer".into(),
+            },
+            ProviderEvent::ResponseCompleted {
+                finish_reason: FinishReason::Length,
+            },
         ]);
         assert!(matches!(a.finalize(), Assembled::Truncated { .. }));
     }
@@ -380,9 +481,18 @@ mod tests {
     fn length_with_tool_call_blocks_is_invalid() {
         let a = assembler_with(vec![
             ProviderEvent::ResponseStarted,
-            ProviderEvent::ToolCallStarted { block: 0, id: "c1".into(), name: "t".into() },
-            ProviderEvent::ToolCallArgumentsDelta { block: 0, json: "{}".into() },
-            ProviderEvent::ResponseCompleted { finish_reason: FinishReason::Length },
+            ProviderEvent::ToolCallStarted {
+                block: 0,
+                id: "c1".into(),
+                name: "t".into(),
+            },
+            ProviderEvent::ToolCallArgumentsDelta {
+                block: 0,
+                json: "{}".into(),
+            },
+            ProviderEvent::ResponseCompleted {
+                finish_reason: FinishReason::Length,
+            },
         ]);
         match a.finalize() {
             Assembled::Invalid { error } => {
@@ -397,7 +507,9 @@ mod tests {
         let a = assembler_with(vec![ProviderEvent::ResponseStarted]);
         assert!(matches!(
             a.finalize(),
-            Assembled::Invalid { error: AssemblyError::EndedWithoutCompletion }
+            Assembled::Invalid {
+                error: AssemblyError::EndedWithoutCompletion
+            }
         ));
     }
 
@@ -405,9 +517,19 @@ mod tests {
     fn later_usage_wins() {
         let a = assembler_with(vec![
             ProviderEvent::ResponseStarted,
-            ProviderEvent::UsageUpdated(Usage { input_tokens: 1, output_tokens: 1, cached_input_tokens: None }),
-            ProviderEvent::UsageUpdated(Usage { input_tokens: 9, output_tokens: 2, cached_input_tokens: Some(3) }),
-            ProviderEvent::ResponseCompleted { finish_reason: FinishReason::Stop },
+            ProviderEvent::UsageUpdated(Usage {
+                input_tokens: 1,
+                output_tokens: 1,
+                cached_input_tokens: None,
+            }),
+            ProviderEvent::UsageUpdated(Usage {
+                input_tokens: 9,
+                output_tokens: 2,
+                cached_input_tokens: Some(3),
+            }),
+            ProviderEvent::ResponseCompleted {
+                finish_reason: FinishReason::Stop,
+            },
         ]);
         match a.finalize() {
             Assembled::Complete { usage: Some(u), .. } => {
@@ -422,13 +544,28 @@ mod tests {
     fn error_poisons_finalize_even_if_stream_completes() {
         let mut a = ResponseAssembler::new();
         a.push(ProviderEvent::ResponseStarted).unwrap();
-        let _ = a.push(ProviderEvent::TextDelta { block: 0, text: "a".into() });
-        let _ = a.push(ProviderEvent::ReasoningDelta { block: 0, text: "bad kind".into() });
-        let _ = a.push(ProviderEvent::ToolCallStarted { block: 1, id: "c1".into(), name: "t".into() });
-        let _ = a.push(ProviderEvent::ResponseCompleted { finish_reason: FinishReason::Stop });
+        let _ = a.push(ProviderEvent::TextDelta {
+            block: 0,
+            text: "a".into(),
+        });
+        let _ = a.push(ProviderEvent::ReasoningDelta {
+            block: 0,
+            text: "bad kind".into(),
+        });
+        let _ = a.push(ProviderEvent::ToolCallStarted {
+            block: 1,
+            id: "c1".into(),
+            name: "t".into(),
+        });
+        let _ = a.push(ProviderEvent::ResponseCompleted {
+            finish_reason: FinishReason::Stop,
+        });
         match a.finalize() {
             Assembled::Invalid { error } => {
-                assert!(matches!(error, AssemblyError::BlockKindMismatch { block: 0 }))
+                assert!(matches!(
+                    error,
+                    AssemblyError::BlockKindMismatch { block: 0 }
+                ))
             }
             other => panic!("expected invalid, got {other:?}"),
         }
@@ -438,9 +575,17 @@ mod tests {
     fn block_index_gaps_are_accepted() {
         let a = assembler_with(vec![
             ProviderEvent::ResponseStarted,
-            ProviderEvent::TextDelta { block: 0, text: "a".into() },
-            ProviderEvent::TextDelta { block: 5, text: "b".into() },
-            ProviderEvent::ResponseCompleted { finish_reason: FinishReason::Stop },
+            ProviderEvent::TextDelta {
+                block: 0,
+                text: "a".into(),
+            },
+            ProviderEvent::TextDelta {
+                block: 5,
+                text: "b".into(),
+            },
+            ProviderEvent::ResponseCompleted {
+                finish_reason: FinishReason::Stop,
+            },
         ]);
         match a.finalize() {
             Assembled::Complete { blocks, .. } => {
@@ -456,18 +601,38 @@ mod tests {
     fn two_tool_calls_assemble_in_stream_order() {
         let a = assembler_with(vec![
             ProviderEvent::ResponseStarted,
-            ProviderEvent::ToolCallStarted { block: 0, id: "c1".into(), name: "a".into() },
-            ProviderEvent::ToolCallArgumentsDelta { block: 0, json: "{\"x\":1}".into() },
-            ProviderEvent::ToolCallStarted { block: 1, id: "c2".into(), name: "b".into() },
-            ProviderEvent::ToolCallArgumentsDelta { block: 1, json: "{}".into() },
-            ProviderEvent::ResponseCompleted { finish_reason: FinishReason::Stop },
+            ProviderEvent::ToolCallStarted {
+                block: 0,
+                id: "c1".into(),
+                name: "a".into(),
+            },
+            ProviderEvent::ToolCallArgumentsDelta {
+                block: 0,
+                json: "{\"x\":1}".into(),
+            },
+            ProviderEvent::ToolCallStarted {
+                block: 1,
+                id: "c2".into(),
+                name: "b".into(),
+            },
+            ProviderEvent::ToolCallArgumentsDelta {
+                block: 1,
+                json: "{}".into(),
+            },
+            ProviderEvent::ResponseCompleted {
+                finish_reason: FinishReason::Stop,
+            },
         ]);
         match a.finalize() {
             Assembled::Complete { blocks, .. } => {
                 assert_eq!(blocks.len(), 2);
-                assert!(matches!(&blocks[0], ContentBlock::ToolCall { id, .. } if id == &ToolCallId::from("c1")));
-                assert!(matches!(&blocks[1], ContentBlock::ToolCall { id, arguments, .. }
-                    if id == &ToolCallId::from("c2") && arguments == &serde_json::json!({})));
+                assert!(
+                    matches!(&blocks[0], ContentBlock::ToolCall { id, .. } if id == &ToolCallId::from("c1"))
+                );
+                assert!(
+                    matches!(&blocks[1], ContentBlock::ToolCall { id, arguments, .. }
+                    if id == &ToolCallId::from("c2") && arguments == &serde_json::json!({}))
+                );
             }
             other => panic!("expected complete, got {other:?}"),
         }

@@ -18,8 +18,14 @@ impl Default for BudgetPolicy {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BudgetVerdict {
-    Within { available_tokens: u64 },
-    Exceeded { measured_tokens: u64, available_tokens: u64, source: TokenMeasurementSource },
+    Within {
+        available_tokens: u64,
+    },
+    Exceeded {
+        measured_tokens: u64,
+        available_tokens: u64,
+        source: TokenMeasurementSource,
+    },
 }
 
 pub fn evaluate(
@@ -27,7 +33,9 @@ pub fn evaluate(
     measurement: &TokenMeasurement,
     policy: &BudgetPolicy,
 ) -> BudgetVerdict {
-    let margin = measurement.safety_margin_tokens.saturating_add(policy.extra_safety_margin_tokens);
+    let margin = measurement
+        .safety_margin_tokens
+        .saturating_add(policy.extra_safety_margin_tokens);
     let reservations = policy.reserved_output_tokens.saturating_add(margin);
     let window = capabilities.context_tokens as u64;
     let available_tokens = window.saturating_sub(reservations);
@@ -86,7 +94,11 @@ mod tests {
     fn exceeds_when_input_plus_reservations_overflow_window() {
         let verdict = evaluate(&caps(200_000), &measurement(189_001, 0), &policy());
         match verdict {
-            BudgetVerdict::Exceeded { measured_tokens, available_tokens, source } => {
+            BudgetVerdict::Exceeded {
+                measured_tokens,
+                available_tokens,
+                source,
+            } => {
                 assert_eq!(measured_tokens, 189_001);
                 assert_eq!(available_tokens, 189_000);
                 assert_eq!(source, TokenMeasurementSource::Heuristic);
@@ -104,6 +116,11 @@ mod tests {
     #[test]
     fn within_at_exact_boundary_is_inclusive() {
         let verdict = evaluate(&caps(200_000), &measurement(189_000, 0), &policy());
-        assert!(matches!(verdict, BudgetVerdict::Within { available_tokens: 189_000 }));
+        assert!(matches!(
+            verdict,
+            BudgetVerdict::Within {
+                available_tokens: 189_000
+            }
+        ));
     }
 }

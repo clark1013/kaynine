@@ -17,15 +17,36 @@ pub struct EventEnvelope<E> {
 #[serde(tag = "kind")]
 pub enum RealtimeEvent {
     RunStarted,
-    TurnStarted { turn: u32 },
-    TextDelta { block: u32, text: String },
-    ReasoningDelta { block: u32, text: String },
-    ToolCallStarted { block: u32, id: ToolCallId, name: String },
-    UsageUpdated { usage: Usage },
-    ToolProgress { call_id: ToolCallId, message: String },
-    TurnCompleted { finish_reason: FinishReason },
+    TurnStarted {
+        turn: u32,
+    },
+    TextDelta {
+        block: u32,
+        text: String,
+    },
+    ReasoningDelta {
+        block: u32,
+        text: String,
+    },
+    ToolCallStarted {
+        block: u32,
+        id: ToolCallId,
+        name: String,
+    },
+    UsageUpdated {
+        usage: Usage,
+    },
+    ToolProgress {
+        call_id: ToolCallId,
+        message: String,
+    },
+    TurnCompleted {
+        finish_reason: FinishReason,
+    },
     RunCompleted,
-    RunFailed { reason: RunFailureReason },
+    RunFailed {
+        reason: RunFailureReason,
+    },
     RunCancelled,
 }
 
@@ -41,7 +62,10 @@ mod tests {
             run_id: Some(RunId::from("r1")),
             revision: 7,
             run_seq: Some(3),
-            payload: RealtimeEvent::TextDelta { block: 0, text: "你".into() },
+            payload: RealtimeEvent::TextDelta {
+                block: 0,
+                text: "你".into(),
+            },
         };
         let json = serde_json::to_string(&env).unwrap();
         let back: EventEnvelope<RealtimeEvent> = serde_json::from_str(&json).unwrap();

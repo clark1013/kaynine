@@ -40,9 +40,16 @@ pub struct LoopParams {
 
 #[derive(Debug)]
 pub enum LoopOutcome {
-    Completed { messages: Vec<Message> },
-    Failed { reason: RunFailureReason, messages: Vec<Message> },
-    Cancelled { messages: Vec<Message> },
+    Completed {
+        messages: Vec<Message>,
+    },
+    Failed {
+        reason: RunFailureReason,
+        messages: Vec<Message>,
+    },
+    Cancelled {
+        messages: Vec<Message>,
+    },
 }
 
 const CANCELLED_BEFORE_START_TEXT: &str = "工具在执行前被取消";
@@ -60,7 +67,10 @@ pub async fn run_agent_loop(params: LoopParams) -> LoopOutcome {
             return finish(
                 &params,
                 &seq,
-                LoopOutcome::Failed { reason: RunFailureReason::Internal, messages: produced },
+                LoopOutcome::Failed {
+                    reason: RunFailureReason::Internal,
+                    messages: produced,
+                },
             )
             .await;
         }
@@ -105,7 +115,10 @@ async fn drive_turns(
         if let Err(reason) =
             validate_request_capabilities(&params.provider.id(), &request, &params.capabilities)
         {
-            return LoopOutcome::Failed { reason, messages: std::mem::take(produced) };
+            return LoopOutcome::Failed {
+                reason,
+                messages: std::mem::take(produced),
+            };
         }
 
         let measurement = match params
@@ -115,7 +128,9 @@ async fn drive_turns(
         {
             Ok(m) => m,
             Err(ProviderError::Cancelled) => {
-                return LoopOutcome::Cancelled { messages: std::mem::take(produced) }
+                return LoopOutcome::Cancelled {
+                    messages: std::mem::take(produced),
+                }
             }
             Err(error) => {
                 return LoopOutcome::Failed {
@@ -125,8 +140,11 @@ async fn drive_turns(
             }
         };
 
-        if let BudgetVerdict::Exceeded { measured_tokens, available_tokens, source } =
-            evaluate(&params.capabilities, &measurement, &params.budget)
+        if let BudgetVerdict::Exceeded {
+            measured_tokens,
+            available_tokens,
+            source,
+        } = evaluate(&params.capabilities, &measurement, &params.budget)
         {
             return LoopOutcome::Failed {
                 reason: RunFailureReason::ContextBudgetExceeded {
@@ -147,7 +165,9 @@ async fn drive_turns(
         {
             Ok(s) => s,
             Err(ProviderError::Cancelled) => {
-                return LoopOutcome::Cancelled { messages: std::mem::take(produced) }
+                return LoopOutcome::Cancelled {
+                    messages: std::mem::take(produced),
+                }
             }
             Err(error) => {
                 return LoopOutcome::Failed {
@@ -160,7 +180,9 @@ async fn drive_turns(
         let assembled = match consume_stream(params, seq, stream).await {
             StreamOutcome::Assembled(a) => a,
             StreamOutcome::Cancelled => {
-                return LoopOutcome::Cancelled { messages: std::mem::take(produced) }
+                return LoopOutcome::Cancelled {
+                    messages: std::mem::take(produced),
+                }
             }
             StreamOutcome::Failed(error) => {
                 return LoopOutcome::Failed {
@@ -171,18 +193,28 @@ async fn drive_turns(
         };
 
         let (assistant, finish_reason, calls, assistant_blocks) = match assembled {
-            Assembled::Complete { blocks, finish_reason, .. } => {
+            Assembled::Complete {
+                blocks,
+                finish_reason,
+                ..
+            } => {
                 let calls = blocks
                     .iter()
                     .filter_map(|b| match b {
-                        ContentBlock::ToolCall { id, name, arguments } => {
-                            Some((id.clone(), name.clone(), arguments.clone()))
-                        }
+                        ContentBlock::ToolCall {
+                            id,
+                            name,
+                            arguments,
+                        } => Some((id.clone(), name.clone(), arguments.clone())),
                         _ => None,
                     })
                     .collect::<Vec<_>>();
                 (
-                    Message::Assistant { blocks: blocks.clone(), finish_reason, truncated: false },
+                    Message::Assistant {
+                        blocks: blocks.clone(),
+                        finish_reason,
+                        truncated: false,
+                    },
                     finish_reason,
                     calls,
                     blocks,
@@ -200,7 +232,9 @@ async fn drive_turns(
             ),
             Assembled::Invalid { error } => {
                 return LoopOutcome::Failed {
-                    reason: RunFailureReason::Provider(ProviderError::Protocol(format!("{error:?}"))),
+                    reason: RunFailureReason::Provider(ProviderError::Protocol(format!(
+                        "{error:?}"
+                    ))),
                     messages: std::mem::take(produced),
                 }
             }
@@ -210,7 +244,9 @@ async fn drive_turns(
         emit(params, seq, RealtimeEvent::TurnCompleted { finish_reason }).await;
 
         if calls.is_empty() {
-            return LoopOutcome::Completed { messages: std::mem::take(produced) };
+            return LoopOutcome::Completed {
+                messages: std::mem::take(produced),
+            };
         }
 
         let turn_id = TurnId::generate();
@@ -228,12 +264,18 @@ async fn drive_turns(
             results.push(result);
         }
 
-        chain.push(ModelMessage::Assistant { blocks: assistant_blocks });
-        chain.push(ModelMessage::ToolResults { results: results.clone() });
+        chain.push(ModelMessage::Assistant {
+            blocks: assistant_blocks,
+        });
+        chain.push(ModelMessage::ToolResults {
+            results: results.clone(),
+        });
         produced.push(Message::ToolResult { results });
 
         if params.cancel.is_cancelled() {
-            return LoopOutcome::Cancelled { messages: std::mem::take(produced) };
+            return LoopOutcome::Cancelled {
+                messages: std::mem::take(produced),
+            };
         }
     }
 }
@@ -259,11 +301,11 @@ async fn consume_stream(
         match item {
             None => {
                 return match assembler.finalize() {
-                    Assembled::Invalid { error: AssemblyError::EndedWithoutCompletion } => {
-                        StreamOutcome::Failed(ProviderError::Protocol(
-                            "stream ended without ResponseCompleted".into(),
-                        ))
-                    }
+                    Assembled::Invalid {
+                        error: AssemblyError::EndedWithoutCompletion,
+                    } => StreamOutcome::Failed(ProviderError::Protocol(
+                        "stream ended without ResponseCompleted".into(),
+                    )),
                     assembled => StreamOutcome::Assembled(assembled),
                 };
             }
@@ -285,17 +327,21 @@ async fn consume_stream(
 
 fn to_realtime(event: &ProviderEvent) -> Option<RealtimeEvent> {
     match event {
-        ProviderEvent::TextDelta { block, text } => {
-            Some(RealtimeEvent::TextDelta { block: *block, text: text.clone() })
-        }
-        ProviderEvent::ReasoningDelta { block, text } => {
-            Some(RealtimeEvent::ReasoningDelta { block: *block, text: text.clone() })
-        }
-        ProviderEvent::ToolCallStarted { block, id, name } => Some(RealtimeEvent::ToolCallStarted {
+        ProviderEvent::TextDelta { block, text } => Some(RealtimeEvent::TextDelta {
             block: *block,
-            id: ToolCallId::from(id.clone()),
-            name: name.clone(),
+            text: text.clone(),
         }),
+        ProviderEvent::ReasoningDelta { block, text } => Some(RealtimeEvent::ReasoningDelta {
+            block: *block,
+            text: text.clone(),
+        }),
+        ProviderEvent::ToolCallStarted { block, id, name } => {
+            Some(RealtimeEvent::ToolCallStarted {
+                block: *block,
+                id: ToolCallId::from(id.clone()),
+                name: name.clone(),
+            })
+        }
         ProviderEvent::UsageUpdated(usage) => Some(RealtimeEvent::UsageUpdated { usage: *usage }),
         _ => None,
     }
@@ -336,7 +382,10 @@ async fn execute_tool(
     };
 
     let (progress_tx, mut progress_rx) = mpsc::channel::<ToolProgress>(16);
-    let exec = ToolExecutionContext { cancel: params.cancel.clone(), progress: progress_tx };
+    let exec = ToolExecutionContext {
+        cancel: params.cancel.clone(),
+        progress: progress_tx,
+    };
     let tool = tool.clone();
     let join = tokio::spawn(async move { tool.execute(prepared, exec).await });
 
@@ -368,9 +417,11 @@ async fn execute_tool(
     let result = join.await;
     let _ = drainer.await;
     match result {
-        Ok(Ok(output)) => {
-            ToolResultPayload { call_id, is_error: output.is_error, text: output.text }
-        }
+        Ok(Ok(output)) => ToolResultPayload {
+            call_id,
+            is_error: output.is_error,
+            text: output.text,
+        },
         Ok(Err(error)) => ToolResultPayload {
             call_id,
             is_error: true,
@@ -402,9 +453,9 @@ async fn emit(params: &LoopParams, seq: &Arc<AtomicU64>, payload: RealtimeEvent)
 async fn finish(params: &LoopParams, seq: &Arc<AtomicU64>, outcome: LoopOutcome) -> LoopOutcome {
     let terminal = match &outcome {
         LoopOutcome::Completed { .. } => RealtimeEvent::RunCompleted,
-        LoopOutcome::Failed { reason, .. } => {
-            RealtimeEvent::RunFailed { reason: reason.clone() }
-        }
+        LoopOutcome::Failed { reason, .. } => RealtimeEvent::RunFailed {
+            reason: reason.clone(),
+        },
         LoopOutcome::Cancelled { .. } => RealtimeEvent::RunCancelled,
     };
     emit(params, seq, terminal).await;

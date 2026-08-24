@@ -76,9 +76,11 @@ impl Message {
             Message::Assistant { blocks, .. } => blocks
                 .iter()
                 .filter_map(|b| match b {
-                    ContentBlock::ToolCall { id, name, arguments } => {
-                        Some((id.clone(), name.clone(), arguments.clone()))
-                    }
+                    ContentBlock::ToolCall {
+                        id,
+                        name,
+                        arguments,
+                    } => Some((id.clone(), name.clone(), arguments.clone())),
                     _ => None,
                 })
                 .collect(),
@@ -95,7 +97,10 @@ mod tests {
     fn message_roundtrips_through_serde() {
         let msg = Message::Assistant {
             blocks: vec![
-                ContentBlock::Reasoning { text: "thinking".into(), provider_state: None },
+                ContentBlock::Reasoning {
+                    text: "thinking".into(),
+                    provider_state: None,
+                },
                 ContentBlock::ToolCall {
                     id: ToolCallId::from("call-1"),
                     name: "read_file".into(),

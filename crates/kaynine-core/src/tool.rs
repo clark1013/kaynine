@@ -24,11 +24,22 @@ pub enum Concurrency {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "capability")]
 pub enum Capability {
-    FileRead { path: PathBuf },
-    FileWrite { path: PathBuf },
-    ProcessSpawn { program: String, cwd: PathBuf },
-    NetworkAccess { origin: String },
-    SecretUse { credential: String },
+    FileRead {
+        path: PathBuf,
+    },
+    FileWrite {
+        path: PathBuf,
+    },
+    ProcessSpawn {
+        program: String,
+        cwd: PathBuf,
+    },
+    NetworkAccess {
+        origin: String,
+    },
+    SecretUse {
+        credential: String,
+    },
     ExternalMutation {
         namespace: String,
         action: String,

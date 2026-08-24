@@ -43,23 +43,38 @@ impl FakeProvider {
     }
 
     pub fn push_events(&self, events: Vec<ProviderEvent>) {
-        self.scripts.lock().unwrap().push_back(ScriptedResponse::Events(events));
+        self.scripts
+            .lock()
+            .unwrap()
+            .push_back(ScriptedResponse::Events(events));
     }
 
     pub fn push_events_then_hang(&self, events: Vec<ProviderEvent>) {
-        self.scripts.lock().unwrap().push_back(ScriptedResponse::EventsThenHang(events));
+        self.scripts
+            .lock()
+            .unwrap()
+            .push_back(ScriptedResponse::EventsThenHang(events));
     }
 
     pub fn push_events_then_error(&self, events: Vec<ProviderEvent>, error: ProviderError) {
-        self.scripts.lock().unwrap().push_back(ScriptedResponse::EventsThenError(events, error));
+        self.scripts
+            .lock()
+            .unwrap()
+            .push_back(ScriptedResponse::EventsThenError(events, error));
     }
 
     pub fn push_error(&self, error: ProviderError) {
-        self.scripts.lock().unwrap().push_back(ScriptedResponse::Error(error));
+        self.scripts
+            .lock()
+            .unwrap()
+            .push_back(ScriptedResponse::Error(error));
     }
 
     pub fn push_hang(&self) {
-        self.scripts.lock().unwrap().push_back(ScriptedResponse::Hang);
+        self.scripts
+            .lock()
+            .unwrap()
+            .push_back(ScriptedResponse::Hang);
     }
 
     pub fn requests(&self) -> Vec<ModelRequest> {
@@ -91,17 +106,14 @@ impl ModelProvider for FakeProvider {
         let script = {
             let mut scripts = self.scripts.lock().unwrap();
             self.requests.lock().unwrap().push(request);
-            scripts
-                .pop_front()
-                .unwrap_or_else(|| {
-                    ScriptedResponse::Error(ProviderError::Unknown("no scripted response".into()))
-                })
+            scripts.pop_front().unwrap_or_else(|| {
+                ScriptedResponse::Error(ProviderError::Unknown("no scripted response".into()))
+            })
         };
         let stream = match script {
-            ScriptedResponse::Events(events) => futures::stream::iter(
-                events.into_iter().map(Ok).collect::<Vec<_>>(),
-            )
-            .boxed(),
+            ScriptedResponse::Events(events) => {
+                futures::stream::iter(events.into_iter().map(Ok).collect::<Vec<_>>()).boxed()
+            }
             ScriptedResponse::EventsThenHang(events) => {
                 let cancel = cancel.clone();
                 futures::stream::iter(events.into_iter().map(Ok).collect::<Vec<_>>())
@@ -118,9 +130,7 @@ impl ModelProvider for FakeProvider {
                 items.push(Err(error));
                 futures::stream::iter(items).boxed()
             }
-            ScriptedResponse::Error(error) => {
-                futures::stream::iter(vec![Err(error)]).boxed()
-            }
+            ScriptedResponse::Error(error) => futures::stream::iter(vec![Err(error)]).boxed(),
             ScriptedResponse::Hang => {
                 let cancel = cancel.clone();
                 futures::stream::once(async move {
@@ -179,7 +189,10 @@ impl CredentialProvider for FakeCredentialProvider {
 }
 
 type ToolBehavior = Arc<
-    dyn Fn(PreparedToolCall, ToolExecutionContext) -> BoxFuture<'static, Result<ToolOutput, ToolError>>
+    dyn Fn(
+            PreparedToolCall,
+            ToolExecutionContext,
+        ) -> BoxFuture<'static, Result<ToolOutput, ToolError>>
         + Send
         + Sync,
 >;
@@ -193,7 +206,10 @@ impl ScriptedTool {
     pub fn echo(name: &str) -> Self {
         Self::with_behavior(name, |call, _ctx| {
             Box::pin(async move {
-                Ok(ToolOutput { is_error: false, text: call.arguments.to_string() })
+                Ok(ToolOutput {
+                    is_error: false,
+                    text: call.arguments.to_string(),
+                })
             })
         })
     }
@@ -223,7 +239,10 @@ impl ScriptedTool {
 
     pub fn with_behavior<F>(name: &str, behavior: F) -> Self
     where
-        F: Fn(PreparedToolCall, ToolExecutionContext) -> BoxFuture<'static, Result<ToolOutput, ToolError>>
+        F: Fn(
+                PreparedToolCall,
+                ToolExecutionContext,
+            ) -> BoxFuture<'static, Result<ToolOutput, ToolError>>
             + Send
             + Sync
             + 'static,
@@ -298,14 +317,22 @@ mod tests {
         });
         provider.push_events(vec![
             ProviderEvent::ResponseStarted,
-            ProviderEvent::TextDelta { block: 0, text: "hi".into() },
-            ProviderEvent::ResponseCompleted { finish_reason: FinishReason::Stop },
+            ProviderEvent::TextDelta {
+                block: 0,
+                text: "hi".into(),
+            },
+            ProviderEvent::ResponseCompleted {
+                finish_reason: FinishReason::Stop,
+            },
         ]);
         provider.push_error(ProviderError::Network("boom".into()));
 
         let cancel = CancellationToken::new();
         let creds = FakeCredentialProvider::default();
-        let mut stream = provider.stream(request(), &creds, cancel.clone()).await.unwrap();
+        let mut stream = provider
+            .stream(request(), &creds, cancel.clone())
+            .await
+            .unwrap();
         use futures::StreamExt;
         let first = stream.next().await.unwrap().unwrap();
         assert!(matches!(first, ProviderEvent::ResponseStarted));
@@ -333,7 +360,10 @@ mod tests {
         provider.push_hang();
         let cancel = CancellationToken::new();
         let creds = FakeCredentialProvider::default();
-        let mut stream = provider.stream(request(), &creds, cancel.clone()).await.unwrap();
+        let mut stream = provider
+            .stream(request(), &creds, cancel.clone())
+            .await
+            .unwrap();
         cancel.cancel();
         use futures::StreamExt;
         let item = stream.next().await.unwrap();
@@ -345,7 +375,10 @@ mod tests {
         let counter = FakeTokenCounter::fixed(42);
         let cancel = CancellationToken::new();
         let creds = FakeCredentialProvider::default();
-        let m = counter.count_input(&request(), &creds, cancel).await.unwrap();
+        let m = counter
+            .count_input(&request(), &creds, cancel)
+            .await
+            .unwrap();
         assert_eq!(m.input_tokens, 42);
         assert_eq!(m.source, TokenMeasurementSource::Heuristic);
     }
@@ -359,13 +392,19 @@ mod tests {
             turn_id: TurnId::from("t"),
             call_id: ToolCallId::from("c1"),
         };
-        let prepared = tool.prepare(serde_json::json!({"a": 1}), &ctx).await.unwrap();
+        let prepared = tool
+            .prepare(serde_json::json!({"a": 1}), &ctx)
+            .await
+            .unwrap();
         assert_eq!(prepared.call_id, ToolCallId::from("c1"));
         let (tx, _rx) = tokio::sync::mpsc::channel(4);
         let out = tool
             .execute(
                 prepared,
-                ToolExecutionContext { cancel: CancellationToken::new(), progress: tx },
+                ToolExecutionContext {
+                    cancel: CancellationToken::new(),
+                    progress: tx,
+                },
             )
             .await
             .unwrap();
@@ -386,7 +425,13 @@ mod tests {
         cancel.cancel();
         let (tx, _rx) = tokio::sync::mpsc::channel(4);
         let result = tool
-            .execute(prepared, ToolExecutionContext { cancel, progress: tx })
+            .execute(
+                prepared,
+                ToolExecutionContext {
+                    cancel,
+                    progress: tx,
+                },
+            )
             .await;
         assert!(matches!(result, Err(ToolError::Cancelled)));
     }

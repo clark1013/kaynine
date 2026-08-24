@@ -25,12 +25,18 @@ pub fn project_and_validate(history: &[Message]) -> Result<Vec<ModelMessage>, Ch
 
     for message in history {
         match message {
-            Message::User { blocks } => projected.push(ModelMessage::User { blocks: blocks.clone() }),
+            Message::User { blocks } => projected.push(ModelMessage::User {
+                blocks: blocks.clone(),
+            }),
             Message::Assistant { blocks, .. } => {
                 if let Some(call_id) = pending.first() {
-                    return Err(ChainError::DanglingToolCall { call_id: call_id.clone() });
+                    return Err(ChainError::DanglingToolCall {
+                        call_id: call_id.clone(),
+                    });
                 }
-                projected.push(ModelMessage::Assistant { blocks: blocks.clone() });
+                projected.push(ModelMessage::Assistant {
+                    blocks: blocks.clone(),
+                });
                 pending = blocks
                     .iter()
                     .filter_map(|b| match b {
@@ -44,21 +50,28 @@ pub fn project_and_validate(history: &[Message]) -> Result<Vec<ModelMessage>, Ch
                     let satisfied: std::collections::HashSet<&ToolCallId> =
                         results.iter().map(|r| &r.call_id).collect();
                     if let Some(call_id) = pending.iter().find(|id| !satisfied.contains(id)) {
-                        return Err(ChainError::DanglingToolCall { call_id: call_id.clone() });
+                        return Err(ChainError::DanglingToolCall {
+                            call_id: call_id.clone(),
+                        });
                     }
                     return match results.last() {
-                        Some(result) => Err(ChainError::UnexpectedToolResult { call_id: result.call_id.clone() }),
+                        Some(result) => Err(ChainError::UnexpectedToolResult {
+                            call_id: result.call_id.clone(),
+                        }),
                         None => Err(ChainError::DanglingToolCall {
                             call_id: pending[0].clone(),
                         }),
                     };
                 }
-                for (position, (result, expected)) in results.iter().zip(pending.iter()).enumerate() {
+                for (position, (result, expected)) in results.iter().zip(pending.iter()).enumerate()
+                {
                     if result.call_id != *expected {
                         return Err(ChainError::ToolResultOrderMismatch { position });
                     }
                 }
-                projected.push(ModelMessage::ToolResults { results: results.clone() });
+                projected.push(ModelMessage::ToolResults {
+                    results: results.clone(),
+                });
                 pending.clear();
             }
             Message::Summary { .. } => {}
@@ -66,7 +79,9 @@ pub fn project_and_validate(history: &[Message]) -> Result<Vec<ModelMessage>, Ch
     }
 
     if let Some(call_id) = pending.first() {
-        return Err(ChainError::DanglingToolCall { call_id: call_id.clone() });
+        return Err(ChainError::DanglingToolCall {
+            call_id: call_id.clone(),
+        });
     }
     Ok(projected)
 }
@@ -114,7 +129,11 @@ mod tests {
 
     #[test]
     fn projects_valid_chain_in_order() {
-        let history = vec![user("q"), assistant_with_calls(&["c1", "c2"]), results(&["c1", "c2"])];
+        let history = vec![
+            user("q"),
+            assistant_with_calls(&["c1", "c2"]),
+            results(&["c1", "c2"]),
+        ];
         let projected = project_and_validate(&history).unwrap();
         assert_eq!(projected.len(), 3);
         assert!(matches!(projected[0], ModelMessage::User { .. }));
@@ -150,7 +169,11 @@ mod tests {
 
     #[test]
     fn rejects_unexpected_tool_result() {
-        let history = vec![user("q"), assistant_with_calls(&["c1"]), results(&["c1", "c2"])];
+        let history = vec![
+            user("q"),
+            assistant_with_calls(&["c1"]),
+            results(&["c1", "c2"]),
+        ];
         assert!(matches!(
             project_and_validate(&history),
             Err(ChainError::UnexpectedToolResult { call_id }) if call_id == ToolCallId::from("c2")
@@ -172,7 +195,11 @@ mod tests {
 
     #[test]
     fn rejects_missing_results_in_batch() {
-        let history = vec![user("q"), assistant_with_calls(&["c1", "c2"]), results(&["c1"])];
+        let history = vec![
+            user("q"),
+            assistant_with_calls(&["c1", "c2"]),
+            results(&["c1"]),
+        ];
         assert!(matches!(
             project_and_validate(&history),
             Err(ChainError::DanglingToolCall { call_id }) if call_id == ToolCallId::from("c2")
@@ -181,10 +208,7 @@ mod tests {
 
     #[test]
     fn rejects_tool_result_without_pending_calls() {
-        let history = vec![
-            user("q"),
-            results(&["c9"]),
-        ];
+        let history = vec![user("q"), results(&["c9"])];
         assert!(matches!(
             project_and_validate(&history),
             Err(ChainError::UnexpectedToolResult { call_id }) if call_id == ToolCallId::from("c9")
@@ -196,7 +220,9 @@ mod tests {
         let history = vec![
             user("q"),
             assistant_with_calls(&["c1"]),
-            Message::ToolResult { results: Vec::new() },
+            Message::ToolResult {
+                results: Vec::new(),
+            },
         ];
         assert!(matches!(
             project_and_validate(&history),

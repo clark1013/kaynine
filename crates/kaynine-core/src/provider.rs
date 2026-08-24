@@ -71,15 +71,9 @@ pub struct ModelRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "role")]
 pub enum ModelMessage {
-    User {
-        blocks: Vec<ContentBlock>,
-    },
-    Assistant {
-        blocks: Vec<ContentBlock>,
-    },
-    ToolResults {
-        results: Vec<ToolResultPayload>,
-    },
+    User { blocks: Vec<ContentBlock> },
+    Assistant { blocks: Vec<ContentBlock> },
+    ToolResults { results: Vec<ToolResultPayload> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,12 +125,27 @@ pub struct TokenMeasurement {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ProviderEvent {
     ResponseStarted,
-    TextDelta { block: u32, text: String },
-    ReasoningDelta { block: u32, text: String },
-    ToolCallStarted { block: u32, id: String, name: String },
-    ToolCallArgumentsDelta { block: u32, json: String },
+    TextDelta {
+        block: u32,
+        text: String,
+    },
+    ReasoningDelta {
+        block: u32,
+        text: String,
+    },
+    ToolCallStarted {
+        block: u32,
+        id: String,
+        name: String,
+    },
+    ToolCallArgumentsDelta {
+        block: u32,
+        json: String,
+    },
     UsageUpdated(Usage),
-    ResponseCompleted { finish_reason: FinishReason },
+    ResponseCompleted {
+        finish_reason: FinishReason,
+    },
 }
 
 pub fn validate_request_capabilities(
@@ -153,9 +162,9 @@ pub fn validate_request_capabilities(
         return Err(mismatch("tools"));
     }
     let has_image = request.messages.iter().any(|m| match m {
-        ModelMessage::User { blocks } | ModelMessage::Assistant { blocks } => {
-            blocks.iter().any(|b| matches!(b, ContentBlock::Image { .. }))
-        }
+        ModelMessage::User { blocks } | ModelMessage::Assistant { blocks } => blocks
+            .iter()
+            .any(|b| matches!(b, ContentBlock::Image { .. })),
         ModelMessage::ToolResults { .. } => false,
     });
     if has_image && !capabilities.supports_images {
@@ -173,7 +182,11 @@ mod tests {
     use crate::message::BinaryRef;
     use crate::tool::Concurrency;
 
-    fn caps(supports_tools: bool, supports_images: bool, supports_reasoning: bool) -> ModelCapabilities {
+    fn caps(
+        supports_tools: bool,
+        supports_images: bool,
+        supports_reasoning: bool,
+    ) -> ModelCapabilities {
         ModelCapabilities {
             context_tokens: 200_000,
             max_output_tokens: 8_192,
@@ -188,7 +201,10 @@ mod tests {
         if image {
             blocks.push(ContentBlock::Image {
                 media_type: "image/png".into(),
-                data: BinaryRef { sha256: "h".into(), byte_len: 1 },
+                data: BinaryRef {
+                    sha256: "h".into(),
+                    byte_len: 1,
+                },
             });
         }
         ModelRequest {
@@ -217,7 +233,9 @@ mod tests {
             &caps(false, true, true),
         )
         .unwrap_err();
-        assert!(matches!(err, RunFailureReason::ModelCapabilityMismatch { requirement, .. } if requirement == "tools"));
+        assert!(
+            matches!(err, RunFailureReason::ModelCapabilityMismatch { requirement, .. } if requirement == "tools")
+        );
     }
 
     #[test]
@@ -228,7 +246,9 @@ mod tests {
             &caps(true, false, true),
         )
         .unwrap_err();
-        assert!(matches!(err, RunFailureReason::ModelCapabilityMismatch { requirement, .. } if requirement == "images"));
+        assert!(
+            matches!(err, RunFailureReason::ModelCapabilityMismatch { requirement, .. } if requirement == "images")
+        );
     }
 
     #[test]
@@ -239,7 +259,9 @@ mod tests {
             &caps(true, true, false),
         )
         .unwrap_err();
-        assert!(matches!(err, RunFailureReason::ModelCapabilityMismatch { requirement, .. } if requirement == "reasoning"));
+        assert!(
+            matches!(err, RunFailureReason::ModelCapabilityMismatch { requirement, .. } if requirement == "reasoning")
+        );
     }
 
     #[test]
