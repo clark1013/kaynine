@@ -60,6 +60,12 @@ pub enum StoreError {
 }
 
 #[derive(Clone, Debug, PartialEq, Error, Serialize, Deserialize)]
+pub enum PolicyError {
+    #[error("policy evaluation failed: {0}")]
+    Evaluate(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Error, Serialize, Deserialize)]
 pub enum KaynineError {
     #[error("invalid request")]
     InvalidRequest,
@@ -131,6 +137,14 @@ mod tests {
         let json = serde_json::to_string(&reason).unwrap();
         let back: RunFailureReason = serde_json::from_str(&json).unwrap();
         assert_eq!(back, reason);
+    }
+
+    #[test]
+    fn policy_error_roundtrips() {
+        let err = PolicyError::Evaluate("boom".into());
+        let json = serde_json::to_string(&err).unwrap();
+        let back: PolicyError = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, err);
     }
 
     #[test]

@@ -6,6 +6,7 @@ pub mod error;
 pub mod event;
 pub mod ids;
 pub mod message;
+pub mod policy;
 pub mod provider;
 pub mod store;
 pub mod testing;

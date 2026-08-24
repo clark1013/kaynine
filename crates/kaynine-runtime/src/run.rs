@@ -9,9 +9,10 @@
 //! Revision"). `RunHooksImpl` below is persistence-only.
 
 use crate::actor::{ActiveRun, ActorState};
+use crate::approval::{ApprovalShared, InteractiveApprovalHandler};
 use crate::service::{
-    CancelOutcome, CancelRequest, RunAccepted, SessionSnapshot, StartRunRequest,
-    UpdateSessionRequest,
+    ApprovalOutcome, ApprovalResolution, CancelOutcome, CancelRequest, RunAccepted,
+    SessionSnapshot, StartRunRequest, SteerAccepted, SteerRequest, UpdateSessionRequest,
 };
 use async_trait::async_trait;
 use kaynine_core::agent_loop::{run_agent_loop, LoopOutcome, LoopParams, RunHooks};
@@ -19,14 +20,16 @@ use kaynine_core::error::{KaynineError, RunFailureReason};
 use kaynine_core::event::EventEnvelope;
 use kaynine_core::ids::{BranchId, EntryId, ModelId, RunId, SessionId};
 use kaynine_core::message::{ContentBlock, FinishReason, Message, ToolResultPayload};
+use kaynine_core::policy::SteerSource;
 use kaynine_core::provider::{GenerationOptions, ReasoningLevel};
 use kaynine_core::store::{
     AppendOutcome, AuthoritativeEvent, CommandOutcome, CommandRecord, EntryRecord, LeaseOwner,
-    RunRecord, RunState, SessionRecord, SessionStore, SteerState, ToolCallRecord, ToolCallState,
+    RunRecord, RunState, SessionRecord, SessionStore, SteerRecord, SteerState, ToolCallRecord,
+    ToolCallState,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex as AsyncMutex};
 use tokio_util::sync::CancellationToken;
@@ -43,6 +46,55 @@ const CANCEL_SLACK: Duration = Duration::from_secs(5);
 /// after the run task joins (covers the append-vs-read visibility race).
 const TERMINAL_POLL: Duration = Duration::from_secs(1);
 const TERMINAL_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Steer queue shared by the actor (producer), the loop's `SteerSource`
+/// (reader), and `RunHooksImpl::on_steer_applied` (drainer). `pending()` does
+/// NOT remove items: only the runtime hook removes them when it persists
+/// `SteerApplied`, so a steer is injected exactly once. The actor and run task
+/// never race on it (single actor thread + the run task between safe points).
+pub(crate) struct SteerQueue {
+    items: Mutex<VecDeque<(String, String)>>,
+}
+
+impl SteerQueue {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            items: Mutex::new(VecDeque::new()),
+        })
+    }
+
+    pub(crate) fn push(&self, steer_id: String, content: String) {
+        self.items
+            .lock()
+            .expect("steer queue mutex poisoned")
+            .push_back((steer_id, content));
+    }
+
+    fn contents(&self) -> Vec<String> {
+        self.items
+            .lock()
+            .expect("steer queue mutex poisoned")
+            .iter()
+            .map(|(_, content)| content.clone())
+            .collect()
+    }
+
+    /// Removes the first `count` queued items, returning their
+    /// (steer_id, content) pairs for SteerApplied persistence.
+    fn take(&self, count: usize) -> Vec<(String, String)> {
+        let mut items = self.items.lock().expect("steer queue mutex poisoned");
+        (0..count.min(items.len()))
+            .filter_map(|_| items.pop_front())
+            .collect()
+    }
+}
+
+#[async_trait]
+impl SteerSource for SteerQueue {
+    async fn pending(&self) -> Vec<String> {
+        self.contents()
+    }
+}
 
 pub(crate) async fn build_snapshot(
     store: &dyn SessionStore,
@@ -219,6 +271,8 @@ async fn start_run(
     }
 
     let cancel = CancellationToken::new();
+    let steer_queue = SteerQueue::new();
+    let approval_shared = Arc::new(ApprovalShared::default());
     let join = spawn_run_task(
         state.store.clone(),
         state.owner.clone(),
@@ -230,6 +284,8 @@ async fn start_run(
         model.clone(),
         reasoning,
         user_entry.entry_id.clone(),
+        steer_queue.clone(),
+        approval_shared.clone(),
         cancel.clone(),
     );
     state.active = Some(crate::actor::ActiveRun {
@@ -239,8 +295,179 @@ async fn start_run(
         cancel,
         join,
         cancel_grace: CANCEL_GRACE,
+        steer_queue,
+        approval_shared,
     });
     Ok(accepted)
+}
+
+pub(crate) async fn handle_steer(
+    state: &mut ActorState,
+    request: SteerRequest,
+    reply: oneshot::Sender<Result<SteerAccepted, KaynineError>>,
+) {
+    let _ = reply.send(steer(state, request).await);
+}
+
+async fn steer(
+    state: &mut ActorState,
+    request: SteerRequest,
+) -> Result<SteerAccepted, KaynineError> {
+    // Documented v0.1 simplification: steering requires a live run; there is
+    // no RunNotActive error variant, so map to InvalidRequest.
+    let active = state
+        .active
+        .as_mut()
+        .filter(|a| a.run_id == request.run_id && !a.join.is_finished())
+        .ok_or(KaynineError::InvalidRequest)?;
+
+    let command = CommandRecord {
+        command_id: request.command_id.clone(),
+        kind: "steer".to_string(),
+        request_hash: format!(
+            "{}/{}/{}",
+            request.session_id, request.run_id, request.content
+        ),
+        result: None,
+    };
+    match state.store.record_command(command.clone()).await? {
+        CommandOutcome::Accepted => {}
+        CommandOutcome::Duplicate(record) => {
+            return match record.result {
+                Some(result) => serde_json::from_value::<SteerAccepted>(result)
+                    .map_err(|_| KaynineError::Internal),
+                None => Err(KaynineError::Internal),
+            };
+        }
+        CommandOutcome::Conflict => return Err(KaynineError::IdempotencyConflict),
+    }
+
+    let steer_id = uuid::Uuid::new_v4().to_string();
+    // Steer 到达即持久化 (SPEC §7): the queued input is durable before it is
+    // visible to the run, so a crash leaves a recoverable Unapplied steer.
+    // The run task commits concurrently (single writer lease, but the actor
+    // and run task share the revision counter), so retry on conflict.
+    let mut new_revision = None;
+    for _ in 0..8 {
+        let expected = *state.revision.lock().await;
+        match state
+            .store
+            .append_events(
+                &request.session_id,
+                expected,
+                &state.owner,
+                vec![AuthoritativeEvent::SteerQueued {
+                    steer: SteerRecord {
+                        steer_id: steer_id.clone(),
+                        session_id: request.session_id.clone(),
+                        content: request.content.clone(),
+                        state: SteerState::Queued,
+                        received_at_unix: std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0),
+                    },
+                }],
+                Vec::new(),
+            )
+            .await
+        {
+            Ok(AppendOutcome::Appended {
+                new_revision: revision,
+            }) => {
+                new_revision = Some(revision);
+                break;
+            }
+            Ok(AppendOutcome::RevisionConflict { current_revision }) => {
+                *state.revision.lock().await = current_revision;
+                continue;
+            }
+            Ok(_) => return Err(KaynineError::Internal),
+            Err(error) => return Err(error),
+        }
+    }
+    let new_revision = new_revision.ok_or(KaynineError::RevisionConflict)?;
+    *state.revision.lock().await = new_revision;
+
+    // Only now does the run see it: injected at the next safe point.
+    active
+        .steer_queue
+        .push(steer_id.clone(), request.content.clone());
+
+    let accepted = SteerAccepted {
+        steer_id,
+        revision: new_revision,
+    };
+    if let Err(error) = state
+        .store
+        .complete_command(
+            &command.command_id,
+            serde_json::to_value(&accepted).map_err(|_| KaynineError::Internal)?,
+        )
+        .await
+    {
+        tracing::error!(?error, command_id = %command.command_id, "steer command result write failed");
+    }
+    Ok(accepted)
+}
+
+pub(crate) async fn handle_resolve_approval(
+    state: &mut ActorState,
+    request: ApprovalResolution,
+    reply: oneshot::Sender<Result<ApprovalOutcome, KaynineError>>,
+) {
+    let _ = reply.send(resolve_approval(state, request).await);
+}
+
+async fn resolve_approval(
+    state: &mut ActorState,
+    request: ApprovalResolution,
+) -> Result<ApprovalOutcome, KaynineError> {
+    let command = CommandRecord {
+        command_id: request.command_id.clone(),
+        kind: "resolve_approval".to_string(),
+        request_hash: format!(
+            "{}/{}/{}/{}",
+            request.session_id, request.run_id, request.call_id, request.approved
+        ),
+        result: None,
+    };
+    match state.store.record_command(command.clone()).await? {
+        CommandOutcome::Accepted => {}
+        CommandOutcome::Duplicate(record) => {
+            return match record.result {
+                Some(result) => serde_json::from_value::<ApprovalOutcome>(result)
+                    .map_err(|_| KaynineError::Internal),
+                None => Err(KaynineError::Internal),
+            };
+        }
+        CommandOutcome::Conflict => return Err(KaynineError::IdempotencyConflict),
+    }
+
+    // Unlike steer, a resolution may legitimately arrive after the run task
+    // finished (e.g. a late decision after the approval timed out); the
+    // shared waiter state outlives the join until the actor drops the run.
+    let outcome = match state.active.as_mut().filter(|a| a.run_id == request.run_id) {
+        Some(active) => InteractiveApprovalHandler::resolve(
+            &active.approval_shared,
+            &request.call_id,
+            request.approved,
+        )
+        .into(),
+        None => ApprovalOutcome::NotFound,
+    };
+
+    if let Err(error) = state
+        .store
+        .complete_command(
+            &command.command_id,
+            serde_json::to_value(outcome).map_err(|_| KaynineError::Internal)?,
+        )
+        .await
+    {
+        tracing::error!(?error, command_id = %command.command_id, "resolve_approval command result write failed");
+    }
+    Ok(outcome)
 }
 
 pub(crate) async fn handle_cancel(
@@ -539,6 +766,8 @@ fn spawn_run_task(
     model: ModelId,
     reasoning: ReasoningLevel,
     user_entry_id: EntryId,
+    steer_queue: Arc<SteerQueue>,
+    approval_shared: Arc<ApprovalShared>,
     cancel: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     let session_id = request.session_id.clone();
@@ -576,10 +805,26 @@ fn spawn_run_task(
             revision: revision.clone(),
             tail: tail.clone(),
             turn: AtomicU32::new(0),
+            steer_queue: steer_queue.clone(),
         });
 
         let (events_tx, mut events_rx) =
             mpsc::channel::<EventEnvelope<kaynine_core::event::RealtimeEvent>>(256);
+        // The interactive approval handler shares the loop's realtime channel
+        // so its events reach the session feed through the same forwarder.
+        let approval = request.approval_timeout.map(|timeout| {
+            Arc::new(InteractiveApprovalHandler::new(
+                store.clone(),
+                session_id.clone(),
+                branch_id.clone(),
+                run_id.clone(),
+                revision.clone(),
+                owner.clone(),
+                events_tx.clone(),
+                approval_shared,
+                timeout,
+            )) as Arc<dyn kaynine_core::policy::ApprovalHandler>
+        });
         let params = LoopParams {
             session_id: session_id.clone(),
             branch_id: branch_id.clone(),
@@ -601,6 +846,9 @@ fn spawn_run_task(
             max_turns: request.max_turns,
             hooks: hooks.clone(),
             cancel_grace: CANCEL_GRACE,
+            policy: request.policy.clone(),
+            approval,
+            steer: Some(steer_queue),
         };
 
         let loop_join = tokio::spawn(run_agent_loop(params));
@@ -608,8 +856,20 @@ fn spawn_run_task(
             // Realtime events carry the latest committed revision at forward
             // time (SPEC §5.3); they never advance the revision themselves.
             envelope.revision = *revision.lock().await;
-            if let Some(seq) = envelope.run_seq {
-                run_seq.fetch_max(seq, Ordering::SeqCst);
+            match envelope.run_seq {
+                Some(seq) => {
+                    run_seq.fetch_max(seq, Ordering::SeqCst);
+                }
+                // Convention: envelopes arriving with run_seq None come from
+                // the runtime (approval handler), not the loop's dense 1..n
+                // counter; the forwarder assigns the next value from the
+                // shared high-water counter. Approval events only flow while
+                // the loop is blocked awaiting the decision, so the assigned
+                // value may duplicate the loop's next seq number — consumers
+                // dedupe by (revision, run_seq).
+                None => {
+                    envelope.run_seq = Some(run_seq.fetch_add(1, Ordering::SeqCst) + 1);
+                }
             }
             let _ = event_tx.send(envelope);
         }
@@ -689,6 +949,9 @@ struct RunHooksImpl {
     /// Chain tail the next entry will hang off; updated after every commit.
     tail: Arc<std::sync::Mutex<EntryId>>,
     turn: AtomicU32,
+    /// Shared with the actor (producer) and the loop's SteerSource; drained
+    /// here so every injected steer is persisted exactly once.
+    steer_queue: Arc<SteerQueue>,
 }
 
 impl RunHooksImpl {
@@ -810,5 +1073,31 @@ impl RunHooks for RunHooksImpl {
             finish_reason,
         }])
         .await
+    }
+
+    /// Persists one SteerApplied + User entry per injected content, in arrival
+    /// order, hanging each entry off the current chain tail (SPEC §7).
+    async fn on_steer_applied(&self, contents: &[String]) -> Result<(), RunFailureReason> {
+        let taken = self.steer_queue.take(contents.len());
+        if taken.is_empty() {
+            return Ok(());
+        }
+        let mut events = Vec::with_capacity(taken.len());
+        let mut tail = self.take_tail();
+        for (steer_id, content) in taken {
+            let entry = EntryRecord {
+                entry_id: EntryId::generate(),
+                parent_entry_id: Some(tail.clone()),
+                branch_id: self.branch_id.clone(),
+                message: Message::User {
+                    blocks: vec![ContentBlock::Text { text: content }],
+                },
+            };
+            tail = entry.entry_id.clone();
+            events.push(AuthoritativeEvent::SteerApplied { steer_id, entry });
+        }
+        self.append(events).await?;
+        self.set_tail(tail);
+        Ok(())
     }
 }

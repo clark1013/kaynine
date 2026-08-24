@@ -104,6 +104,9 @@ async fn drive(
         max_turns: Some(10),
         hooks: Arc::new(NoopHooks),
         cancel_grace: Duration::from_secs(30),
+        policy: Arc::new(kaynine_core::policy::AllowAllPolicy),
+        approval: None,
+        steer: None,
     };
     let outcome = run_agent_loop(params).await;
     let mut collected = Vec::new();
@@ -359,6 +362,9 @@ async fn cancel_during_stream_discards_partial_text() {
         max_turns: Some(10),
         hooks: Arc::new(NoopHooks),
         cancel_grace: Duration::from_secs(30),
+        policy: Arc::new(kaynine_core::policy::AllowAllPolicy),
+        approval: None,
+        steer: None,
     };
     let outcome = run_agent_loop(params).await;
     assert!(matches!(outcome, LoopOutcome::Cancelled { ref messages } if messages.is_empty()));
@@ -414,6 +420,9 @@ async fn cancel_during_tool_batch_synthesizes_results_in_call_order() {
         max_turns: Some(10),
         hooks: Arc::new(NoopHooks),
         cancel_grace: Duration::from_secs(30),
+        policy: Arc::new(kaynine_core::policy::AllowAllPolicy),
+        approval: None,
+        steer: None,
     };
     let outcome = run_agent_loop(params).await;
     match &outcome {
@@ -462,6 +471,9 @@ async fn budget_exceeded_fails_before_provider_call() {
         max_turns: Some(10),
         hooks: Arc::new(NoopHooks),
         cancel_grace: Duration::from_secs(30),
+        policy: Arc::new(kaynine_core::policy::AllowAllPolicy),
+        approval: None,
+        steer: None,
     };
     let outcome = run_agent_loop(params).await;
     match &outcome {
@@ -510,6 +522,9 @@ async fn capability_mismatch_fails_before_any_request() {
         max_turns: Some(10),
         hooks: Arc::new(NoopHooks),
         cancel_grace: Duration::from_secs(30),
+        policy: Arc::new(kaynine_core::policy::AllowAllPolicy),
+        approval: None,
+        steer: None,
     };
     let outcome = run_agent_loop(params).await;
     match &outcome {
@@ -580,6 +595,9 @@ async fn max_turns_exhaustion_fails_as_internal() {
         max_turns: Some(1),
         hooks: Arc::new(NoopHooks),
         cancel_grace: Duration::from_secs(30),
+        policy: Arc::new(kaynine_core::policy::AllowAllPolicy),
+        approval: None,
+        steer: None,
     };
     let outcome = run_agent_loop(params).await;
     match &outcome {
@@ -630,6 +648,9 @@ async fn dangling_tool_call_in_history_fails_before_provider_call() {
         max_turns: Some(10),
         hooks: Arc::new(NoopHooks),
         cancel_grace: Duration::from_secs(30),
+        policy: Arc::new(kaynine_core::policy::AllowAllPolicy),
+        approval: None,
+        steer: None,
     };
     let outcome = run_agent_loop(params).await;
     assert!(matches!(
@@ -732,6 +753,9 @@ async fn drive_with_hooks(
         max_turns: Some(10),
         hooks,
         cancel_grace,
+        policy: Arc::new(AllowAllPolicy),
+        approval: None,
+        steer: None,
     };
     let outcome = run_agent_loop(params).await;
     (outcome, provider)
@@ -888,6 +912,9 @@ async fn uncooperative_tool_hits_cancel_grace_in_doubt() {
         max_turns: Some(10),
         hooks: Arc::new(NoopHooks),
         cancel_grace: Duration::from_millis(100),
+        policy: Arc::new(kaynine_core::policy::AllowAllPolicy),
+        approval: None,
+        steer: None,
     };
     let started = std::time::Instant::now();
     let outcome = run_agent_loop(params).await;
@@ -904,4 +931,361 @@ async fn uncooperative_tool_hits_cancel_grace_in_doubt() {
         }
         other => panic!("expected cancelled, got {other:?}"),
     }
+}
+
+use kaynine_core::policy::{AllowAllPolicy, ApprovalHandler, Policy, SteerSource};
+use kaynine_core::testing::{QueueSteerSource, ScriptedApproval, ScriptedPolicy};
+
+#[allow(clippy::too_many_arguments)]
+async fn drive_with(
+    provider_scripts: Vec<ScriptedResponse>,
+    tools: Vec<Arc<dyn Tool>>,
+    policy: Arc<dyn Policy>,
+    approval: Option<Arc<dyn ApprovalHandler>>,
+    steer: Option<Arc<dyn SteerSource>>,
+    cancel: CancellationToken,
+) -> (
+    LoopOutcome,
+    Arc<FakeProvider>,
+    Vec<EventEnvelope<RealtimeEvent>>,
+) {
+    let provider = Arc::new(FakeProvider::new(caps()));
+    for script in provider_scripts {
+        match script {
+            ScriptedResponse::Events(events) => provider.push_events(events),
+            ScriptedResponse::EventsThenHang(events) => provider.push_events_then_hang(events),
+            ScriptedResponse::EventsThenError(events, error) => {
+                provider.push_events_then_error(events, error)
+            }
+            ScriptedResponse::Error(error) => provider.push_error(error),
+            ScriptedResponse::Hang => provider.push_hang(),
+        }
+    }
+    let (events_tx, mut events_rx) = mpsc::channel(1024);
+    let params = LoopParams {
+        session_id: SessionId::from("s1"),
+        branch_id: BranchId::from("b1"),
+        run_id: RunId::from("r1"),
+        provider: provider.clone(),
+        token_counter: Arc::new(FakeTokenCounter::fixed(1_000)),
+        credentials: Arc::new(FakeCredentialProvider::default()),
+        tools,
+        model: ModelId::from("test-model"),
+        reasoning: ReasoningLevel::Off,
+        generation: GenerationOptions::default(),
+        capabilities: caps(),
+        system_prompt: String::new(),
+        history: vec![Message::User {
+            blocks: vec![ContentBlock::Text { text: "q".into() }],
+        }],
+        provider_options: serde_json::Value::Null,
+        budget: BudgetPolicy::default(),
+        events: events_tx,
+        cancel,
+        max_turns: Some(10),
+        hooks: Arc::new(NoopHooks),
+        cancel_grace: Duration::from_secs(30),
+        policy,
+        approval,
+        steer,
+    };
+    let outcome = run_agent_loop(params).await;
+    let mut collected = Vec::new();
+    while let Ok(env) = events_rx.try_recv() {
+        collected.push(env);
+    }
+    (outcome, provider, collected)
+}
+
+#[tokio::test]
+async fn deny_produces_structured_error_and_run_continues() {
+    let (outcome, provider, _events) = drive_with(
+        vec![
+            ScriptedResponse::Events(tool_call_events(&[("c1", "echo", "{\"x\":1}")])),
+            ScriptedResponse::Events(text_events("完成")),
+        ],
+        vec![Arc::new(ScriptedTool::echo("echo"))],
+        Arc::new(kaynine_core::policy::DenyAllPolicy {
+            reason: "机密".into(),
+        }),
+        None,
+        None,
+        CancellationToken::new(),
+    )
+    .await;
+    match &outcome {
+        LoopOutcome::Completed { messages } => {
+            let results = match &messages[1] {
+                Message::ToolResult { results } => results,
+                other => panic!("expected tool result, got {other:?}"),
+            };
+            assert!(results[0].is_error);
+            assert!(results[0].text.contains("权限拒绝"));
+            assert!(results[0].text.contains("机密"));
+        }
+        other => panic!("expected completed, got {other:?}"),
+    }
+    assert_eq!(provider.requests().len(), 2);
+    match &provider.requests()[1].messages[..] {
+        [.., ModelMessage::ToolResults { results }] => {
+            assert!(results[0].is_error);
+            assert!(results[0].text.contains("机密"));
+        }
+        other => panic!("second request should end with tool results, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn ask_without_handler_fails_closed() {
+    let (outcome, provider, _events) = drive_with(
+        vec![
+            ScriptedResponse::Events(tool_call_events(&[("c1", "echo", "{}")])),
+            ScriptedResponse::Events(text_events("完成")),
+        ],
+        vec![Arc::new(ScriptedTool::echo("echo"))],
+        Arc::new(ScriptedPolicy::ask()),
+        None,
+        None,
+        CancellationToken::new(),
+    )
+    .await;
+    match &outcome {
+        LoopOutcome::Completed { messages } => {
+            let results = match &messages[1] {
+                Message::ToolResult { results } => results,
+                other => panic!("expected tool result, got {other:?}"),
+            };
+            assert!(results[0].is_error);
+            assert!(results[0].text.contains("审批未启用"));
+        }
+        other => panic!("expected completed, got {other:?}"),
+    }
+    assert_eq!(provider.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn ask_with_handler_approval_approved_executes_tool() {
+    let (outcome, _provider, _events) = drive_with(
+        vec![
+            ScriptedResponse::Events(tool_call_events(&[("c1", "echo", "{\"x\":1}")])),
+            ScriptedResponse::Events(text_events("完成")),
+        ],
+        vec![Arc::new(ScriptedTool::echo("echo"))],
+        Arc::new(ScriptedPolicy::ask()),
+        Some(Arc::new(ScriptedApproval {
+            decision: kaynine_core::policy::ApprovalDecision::Approved,
+            wait_cancel_aware: false,
+        })),
+        None,
+        CancellationToken::new(),
+    )
+    .await;
+    match &outcome {
+        LoopOutcome::Completed { messages } => {
+            let results = match &messages[1] {
+                Message::ToolResult { results } => results,
+                other => panic!("expected tool result, got {other:?}"),
+            };
+            assert!(!results[0].is_error);
+            assert_eq!(results[0].text, "{\"x\":1}");
+        }
+        other => panic!("expected completed, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn ask_with_handler_approval_denied_blocks_execution() {
+    let (outcome, _provider, _events) = drive_with(
+        vec![
+            ScriptedResponse::Events(tool_call_events(&[("c1", "echo", "{}")])),
+            ScriptedResponse::Events(text_events("完成")),
+        ],
+        vec![Arc::new(ScriptedTool::echo("echo"))],
+        Arc::new(ScriptedPolicy::ask()),
+        Some(Arc::new(ScriptedApproval {
+            decision: kaynine_core::policy::ApprovalDecision::Denied {
+                reason: "用户拒绝".into(),
+            },
+            wait_cancel_aware: false,
+        })),
+        None,
+        CancellationToken::new(),
+    )
+    .await;
+    match &outcome {
+        LoopOutcome::Completed { messages } => {
+            let results = match &messages[1] {
+                Message::ToolResult { results } => results,
+                other => panic!("expected tool result, got {other:?}"),
+            };
+            assert!(results[0].is_error);
+            assert!(results[0].text.contains("权限拒绝"));
+            assert!(results[0].text.contains("用户拒绝"));
+        }
+        other => panic!("expected completed, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn approval_wait_respects_cancel() {
+    let executed: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let executed_for_tool = executed.clone();
+    let tool = ScriptedTool::with_behavior("echo", move |_call, _ctx| {
+        let executed_for_tool = executed_for_tool.clone();
+        Box::pin(async move {
+            executed_for_tool.lock().unwrap().push("ran".into());
+            Ok(kaynine_core::tool::ToolOutput {
+                is_error: false,
+                text: "ok".into(),
+            })
+        })
+    });
+    let cancel = CancellationToken::new();
+    let cancel_for_task = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancel_for_task.cancel();
+    });
+    let (outcome, _provider, _events) = drive_with(
+        vec![ScriptedResponse::Events(tool_call_events(&[(
+            "c1", "echo", "{}",
+        )]))],
+        vec![Arc::new(tool)],
+        Arc::new(ScriptedPolicy::ask()),
+        Some(Arc::new(ScriptedApproval {
+            decision: kaynine_core::policy::ApprovalDecision::Approved,
+            wait_cancel_aware: true,
+        })),
+        None,
+        cancel,
+    )
+    .await;
+    assert!(matches!(outcome, LoopOutcome::Cancelled { .. }));
+    assert!(executed.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn steers_injected_after_toolless_response() {
+    let (outcome, provider, events) = drive_with(
+        vec![
+            ScriptedResponse::Events(text_events("第一答")),
+            ScriptedResponse::Events(tool_call_events(&[("c1", "echo", "{}")])),
+            ScriptedResponse::Events(text_events("完成")),
+        ],
+        vec![Arc::new(ScriptedTool::echo("echo"))],
+        Arc::new(AllowAllPolicy),
+        None,
+        Some(Arc::new(QueueSteerSource::new(vec![
+            "补充1".into(),
+            "补充2".into(),
+        ]))),
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(matches!(outcome, LoopOutcome::Completed { .. }));
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 3);
+    match &requests[1].messages[..] {
+        [ModelMessage::User { .. }, ModelMessage::Assistant { .. }, ModelMessage::User { blocks: u1 }, ModelMessage::User { blocks: u2 }] =>
+        {
+            assert!(matches!(&u1[0], ContentBlock::Text { text } if text == "补充1"));
+            assert!(matches!(&u2[0], ContentBlock::Text { text } if text == "补充2"));
+        }
+        other => panic!("unexpected second request messages: {other:?}"),
+    }
+    assert!(events
+        .iter()
+        .any(|e| matches!(e.payload, RealtimeEvent::SteerInjected { count: 2 })));
+}
+
+#[tokio::test]
+async fn steers_injected_after_tool_batch() {
+    let (outcome, provider, _events) = drive_with(
+        vec![
+            ScriptedResponse::Events(tool_call_events(&[("c1", "echo", "{}")])),
+            ScriptedResponse::Events(text_events("完成")),
+        ],
+        vec![Arc::new(ScriptedTool::echo("echo"))],
+        Arc::new(AllowAllPolicy),
+        None,
+        Some(Arc::new(QueueSteerSource::new(vec!["转向".into()]))),
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(matches!(outcome, LoopOutcome::Completed { .. }));
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    match &requests[1].messages[..] {
+        [.., ModelMessage::ToolResults { .. }, ModelMessage::User { blocks }] => {
+            assert!(matches!(&blocks[0], ContentBlock::Text { text } if text == "转向"));
+        }
+        other => panic!("unexpected second request messages: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn parallel_safe_tools_run_concurrently() {
+    let started = std::time::Instant::now();
+    let (outcome, _provider, _events) = drive(
+        vec![
+            ScriptedResponse::Events(tool_call_events(&[("c1", "a", "{}"), ("c2", "b", "{}")])),
+            ScriptedResponse::Events(text_events("完成")),
+        ],
+        vec![
+            Arc::new(ScriptedTool::parallel_sleepy(
+                "a",
+                Duration::from_millis(300),
+            )),
+            Arc::new(ScriptedTool::parallel_sleepy(
+                "b",
+                Duration::from_millis(300),
+            )),
+        ],
+        vec![Message::User {
+            blocks: vec![ContentBlock::Text { text: "q".into() }],
+        }],
+    )
+    .await;
+    assert!(matches!(outcome, LoopOutcome::Completed { .. }));
+    assert!(started.elapsed() < Duration::from_millis(500));
+    if let LoopOutcome::Completed { messages } = &outcome {
+        let results = match &messages[1] {
+            Message::ToolResult { results } => results,
+            other => panic!("expected tool result, got {other:?}"),
+        };
+        assert_eq!(results[0].call_id, ToolCallId::from("c1"));
+        assert_eq!(results[1].call_id, ToolCallId::from("c2"));
+        assert!(!results[0].is_error);
+        assert!(!results[1].is_error);
+    }
+}
+
+#[tokio::test]
+async fn mixed_concurrency_batch_runs_sequentially() {
+    let started = std::time::Instant::now();
+    let (outcome, _provider, _events) = drive(
+        vec![
+            ScriptedResponse::Events(tool_call_events(&[
+                ("c1", "seq", "{}"),
+                ("c2", "par", "{}"),
+            ])),
+            ScriptedResponse::Events(text_events("完成")),
+        ],
+        vec![
+            Arc::new(ScriptedTool::cancel_aware_sleep(
+                "seq",
+                Duration::from_millis(300),
+            )),
+            Arc::new(ScriptedTool::parallel_sleepy(
+                "par",
+                Duration::from_millis(300),
+            )),
+        ],
+        vec![Message::User {
+            blocks: vec![ContentBlock::Text { text: "q".into() }],
+        }],
+    )
+    .await;
+    assert!(matches!(outcome, LoopOutcome::Completed { .. }));
+    assert!(started.elapsed() >= Duration::from_millis(600));
 }

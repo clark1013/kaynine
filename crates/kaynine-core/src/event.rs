@@ -48,6 +48,17 @@ pub enum RealtimeEvent {
         reason: RunFailureReason,
     },
     RunCancelled,
+    ApprovalPending {
+        call_id: ToolCallId,
+        deadline_unix: i64,
+    },
+    ApprovalResolved {
+        call_id: ToolCallId,
+        approved: bool,
+    },
+    SteerInjected {
+        count: u32,
+    },
 }
 
 #[cfg(test)]

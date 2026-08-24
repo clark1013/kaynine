@@ -2,10 +2,12 @@
 //! lease, keeps the in-memory current revision, tracks the active run, and
 //! owns the broadcast feed for the session.
 
-use crate::run::{self, build_snapshot};
+use crate::approval::ApprovalShared;
+use crate::run::{self, build_snapshot, SteerQueue};
 use crate::service::{
-    ActiveRunInfo, CancelOutcome, CancelRequest, ReleaseOutcome, RunAccepted, SessionSnapshot,
-    StartRunRequest, UpdateSessionRequest,
+    ActiveRunInfo, ApprovalOutcome, ApprovalResolution, CancelOutcome, CancelRequest,
+    ReleaseOutcome, RunAccepted, SessionSnapshot, StartRunRequest, SteerAccepted, SteerRequest,
+    UpdateSessionRequest,
 };
 use kaynine_core::error::KaynineError;
 use kaynine_core::event::{EventEnvelope, RealtimeEvent};
@@ -42,6 +44,14 @@ pub(crate) enum ActorCommand {
         request: UpdateSessionRequest,
         reply: oneshot::Sender<Result<SessionRecord, KaynineError>>,
     },
+    Steer {
+        request: SteerRequest,
+        reply: oneshot::Sender<Result<SteerAccepted, KaynineError>>,
+    },
+    ResolveApproval {
+        request: ApprovalResolution,
+        reply: oneshot::Sender<Result<ApprovalOutcome, KaynineError>>,
+    },
     Shutdown {
         grace: Duration,
         reply: oneshot::Sender<Result<ActorShutdownOutcome, KaynineError>>,
@@ -74,6 +84,13 @@ pub(crate) struct ActiveRun {
     /// guaranteed to append its terminal within this bound (+ epsilon), so
     /// the cancel handler can wait it out instead of detaching.
     pub(crate) cancel_grace: Duration,
+    /// In-memory steer queue shared with the run task (producer here,
+    /// drained by the run hooks when SteerApplied is persisted).
+    pub(crate) steer_queue: Arc<SteerQueue>,
+    /// Live approval waiters shared with the run task's
+    /// InteractiveApprovalHandler; only populated when the run was started
+    /// with an approval timeout.
+    pub(crate) approval_shared: Arc<ApprovalShared>,
 }
 
 pub(crate) struct ActorState {
@@ -224,6 +241,12 @@ pub(crate) fn spawn(
                 ActorCommand::UpdateSession { request, reply } => {
                     run::handle_update_session(&mut state, request, reply).await;
                 }
+                ActorCommand::Steer { request, reply } => {
+                    run::handle_steer(&mut state, request, reply).await;
+                }
+                ActorCommand::ResolveApproval { request, reply } => {
+                    run::handle_resolve_approval(&mut state, request, reply).await;
+                }
                 ActorCommand::Shutdown { grace, reply } => {
                     state.shutting = true;
                     let outcome = run::handle_shutdown_actor(&mut state, grace).await;
@@ -303,6 +326,12 @@ async fn fail_pending(
                 let _ = reply.send(Err(error.clone()));
             }
             ActorCommand::UpdateSession { reply, .. } => {
+                let _ = reply.send(Err(error.clone()));
+            }
+            ActorCommand::Steer { reply, .. } => {
+                let _ = reply.send(Err(error.clone()));
+            }
+            ActorCommand::ResolveApproval { reply, .. } => {
                 let _ = reply.send(Err(error.clone()));
             }
             ActorCommand::Shutdown { reply, .. } => {
