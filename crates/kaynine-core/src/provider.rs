@@ -1,7 +1,7 @@
 use crate::error::{CredentialError, ProviderError, RunFailureReason};
 use crate::ids::{ModelId, ProviderId};
 use crate::message::{ContentBlock, FinishReason, ToolResultPayload, Usage};
-use crate::tool::{Concurrency, ToolSpec};
+use crate::tool::ToolSpec;
 use async_trait::async_trait;
 use futures_core::Stream;
 use serde::{Deserialize, Serialize};
@@ -90,19 +90,10 @@ pub enum ReasoningLevel {
     High,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct GenerationOptions {
     pub max_output_tokens: Option<u64>,
     pub temperature: Option<f64>,
-}
-
-impl Default for GenerationOptions {
-    fn default() -> Self {
-        Self {
-            max_output_tokens: None,
-            temperature: None,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,6 +171,7 @@ pub fn validate_request_capabilities(
 mod tests {
     use super::*;
     use crate::message::BinaryRef;
+    use crate::tool::Concurrency;
 
     fn caps(supports_tools: bool, supports_images: bool, supports_reasoning: bool) -> ModelCapabilities {
         ModelCapabilities {
