@@ -1622,6 +1622,28 @@ fn small_config() -> CompactionConfig {
 }
 
 #[tokio::test]
+async fn preemptive_trigger_without_compactable_range_proceeds() {
+    let (outcome, provider, hooks) = drive_compaction(
+        vec![ScriptedResponse::Events(text_events("答案"))],
+        Arc::new(FakeTokenCounter::fixed(90_000)),
+        history_with_turns(1, true),
+        Some(CompactionConfig {
+            trigger_ratio: 0.3,
+            keep_recent_turns: 4,
+            max_attempts: 3,
+        }),
+        BudgetPolicy::default(),
+    )
+    .await;
+    assert!(
+        matches!(outcome, LoopOutcome::Completed { .. }),
+        "within-budget run must proceed when nothing is compactable"
+    );
+    assert_eq!(provider.requests().len(), 1);
+    assert!(hooks.checkpoints.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn compaction_reclaims_budget_and_completes() {
     let counter = TwoStepCounter::new(500_000, 100).counter();
     let (outcome, provider, hooks) = drive_compaction(

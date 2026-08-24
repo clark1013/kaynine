@@ -732,18 +732,27 @@ async fn budget_phase(
             (measurement.input_tokens as f64) > (available_tokens as f64) * config.trigger_ratio
         }
     };
+    let originally_within = matches!(verdict, BudgetVerdict::Within { .. });
     if !triggered {
         return BudgetPhase::Ready { request };
     }
 
     let mut current = measurement;
+    let mut last_request = request;
     let mut ready: Option<(ModelRequest, TokenMeasurement)> = None;
     for _attempt in 0..config.max_attempts {
         let Some((cover_len, retain_from)) =
             select_compaction_range(working, config.keep_recent_turns)
         else {
-            // Nothing left that can be compacted.
-            return BudgetPhase::Failed(exceeded_reason(params, &current));
+            // Preemptive compaction is best effort: a run that was within
+            // budget proceeds unchanged when nothing is compactable.
+            return if originally_within {
+                BudgetPhase::Ready {
+                    request: last_request,
+                }
+            } else {
+                BudgetPhase::Failed(exceeded_reason(params, &current))
+            };
         };
         let summary_model = params.compaction_selector.select_model(&params.model);
         let covered = working[..cover_len].to_vec();
@@ -787,6 +796,7 @@ async fn budget_phase(
             Ok(m) => m,
             Err(phase) => return phase,
         };
+        last_request = next_request.clone();
         match evaluate(&params.capabilities, &next, &params.budget) {
             BudgetVerdict::Within { .. } => {
                 ready = Some((next_request, next));
@@ -799,7 +809,13 @@ async fn budget_phase(
                     current = next;
                     continue;
                 }
-                return BudgetPhase::Failed(exceeded_reason(params, &next));
+                return if originally_within {
+                    BudgetPhase::Ready {
+                        request: last_request,
+                    }
+                } else {
+                    BudgetPhase::Failed(exceeded_reason(params, &next))
+                };
             }
         }
     }
@@ -807,6 +823,11 @@ async fn budget_phase(
         return BudgetPhase::Ready { request };
     }
     // Attempts exhausted while still exceeding the window.
+    if originally_within {
+        return BudgetPhase::Ready {
+            request: last_request,
+        };
+    }
     BudgetPhase::Failed(exceeded_reason(params, &current))
 }
 
