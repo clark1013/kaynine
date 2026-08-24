@@ -14,4 +14,4 @@ async-trait = { workspace = true }
 uuid = { workspace = true }
 futures = { workspace = true }
 tracing = { workspace = true }
-futures-core = "0.3"
+futures-core = { workspace = true }
