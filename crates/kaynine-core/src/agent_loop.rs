@@ -498,7 +498,11 @@ async fn execute_tool(
         }
         result = &mut join => result,
     };
-    let _ = drainer.await;
+    // Bounded grace for progress flush: an uncooperative tool task holds the
+    // progress sender, so the channel may never close and the drainer would
+    // otherwise hang forever. At worst the drainer task leaks until the
+    // process exits.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), drainer).await;
     match result {
         Ok(Ok(output)) => ToolResultPayload {
             call_id,
