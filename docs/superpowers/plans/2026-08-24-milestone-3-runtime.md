@@ -128,3 +128,6 @@ pub enum ReleaseOutcome { Released, RunAlreadyActive, NotFound }
 - 权威事件广播的 run_seq 由 hooks 桥独立分配(保证单调),与 loop 实时 run_seq 不共享序列——宿主按 revision 排权威事件、按 run_seq 排同一 Run 内事件;两者混排的去重规则写入 SessionSubscription 文档(SPEC §5.3 允许该解释)
 - capabilities 未提供时用 provider.capabilities() 解析(M6 引入静态目录前的过渡)
 - 多进程并发由 store 层 lease/conflict 兜底;actor 内不重试 RevisionConflict(单写者下不应发生,发生即 Internal)
+- start_run/update_session 两阶段幂等窗口:`record_command` Accepted 之后、`complete_command` 之前进程崩溃,同 command_id 重放会得到 Internal(结果为空)而非重放执行——宿主需换新 command_id 重试并自行检查状态
+- `watch_session` 在 Writer Lease 被其它进程持有时返回 `Err(SessionBusy)`(v0.1 面向单进程桌面;多进程观看可直接读 store,无需 actor)
+- ResyncRequired 后的新 Snapshot 为 store-only(不含活动 actor 的 active_run 内存态);首次 Snapshot 经 actor 命令构建,含 active_run/last_run_seq
