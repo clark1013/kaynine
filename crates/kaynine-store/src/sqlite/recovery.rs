@@ -25,10 +25,16 @@ struct SynthesisItem {
     kind: SynthesisKind,
 }
 
-fn synthesized_entry(parent: Option<EntryId>, call_id: &ToolCallId, text: &str) -> EntryRecord {
+fn synthesized_entry(
+    parent: Option<EntryId>,
+    branch_id: &str,
+    call_id: &ToolCallId,
+    text: &str,
+) -> EntryRecord {
     EntryRecord {
         entry_id: EntryId::generate(),
         parent_entry_id: parent,
+        branch_id: kaynine_core::ids::BranchId(branch_id.to_string()),
         message: Message::ToolResult {
             results: vec![ToolResultPayload {
                 call_id: call_id.clone(),
@@ -235,7 +241,7 @@ pub(crate) fn recover_session(
             SynthesisKind::InDoubt => IN_DOUBT_TEXT,
             SynthesisKind::Cancelled => CANCELLED_TEXT,
         };
-        let entry = synthesized_entry(parent, &item.call_id, text);
+        let entry = synthesized_entry(parent, &branch_id, &item.call_id, text);
         heads.insert(branch_id, Some(entry.entry_id.clone()));
         events.push(AuthoritativeEvent::ToolResultRecorded {
             entry,

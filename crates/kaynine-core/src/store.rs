@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 pub struct EntryRecord {
     pub entry_id: EntryId,
     pub parent_entry_id: Option<EntryId>,
+    pub branch_id: BranchId,
     pub message: Message,
 }
 
@@ -318,6 +319,7 @@ mod tests {
         EntryRecord {
             entry_id: EntryId::from("entry-1"),
             parent_entry_id: Some(EntryId::from("entry-0")),
+            branch_id: BranchId::from("branch-1"),
             message: Message::User {
                 blocks: vec![crate::message::ContentBlock::Text {
                     text: "hello".to_string(),

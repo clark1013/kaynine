@@ -53,10 +53,19 @@ fn create_request() -> CreateSessionRequest {
     }
 }
 
+fn main_branch_id() -> BranchId {
+    BranchId::from("session-1_branch_main")
+}
+
 fn user_entry(id: &str, parent: Option<&str>) -> EntryRecord {
+    user_entry_on(id, parent, main_branch_id())
+}
+
+fn user_entry_on(id: &str, parent: Option<&str>, branch: BranchId) -> EntryRecord {
     EntryRecord {
         entry_id: EntryId::from(id),
         parent_entry_id: parent.map(EntryId::from),
+        branch_id: branch,
         message: Message::User {
             blocks: vec![kaynine_core::message::ContentBlock::Text {
                 text: format!("message {id}"),
@@ -89,10 +98,11 @@ fn tool_call_record() -> ToolCallRecord {
     }
 }
 
-fn tool_result_entry(id: &str, parent: &str, call_id: &str, is_error: bool) -> EntryRecord {
+fn tool_result_entry(id: &str, parent: Option<&str>, call_id: &str, is_error: bool) -> EntryRecord {
     EntryRecord {
         entry_id: EntryId::from(id),
-        parent_entry_id: Some(EntryId::from(parent)),
+        parent_entry_id: parent.map(EntryId::from),
+        branch_id: main_branch_id(),
         message: Message::ToolResult {
             results: vec![ToolResultPayload {
                 call_id: ToolCallId::from(call_id),
@@ -126,10 +136,10 @@ fn owner() -> LeaseOwner {
 // ---------- Task 2: schema, migrations, connection ----------
 
 #[tokio::test]
-async fn user_version_is_one_and_migrate_idempotent() {
+async fn user_version_is_two_and_migrate_idempotent() {
     let (store, path) = fresh_store().await;
     store.migrate().await.expect("second migrate");
-    assert_eq!(store.raw_scalar("PRAGMA user_version"), 1);
+    assert_eq!(store.raw_scalar("PRAGMA user_version"), 2);
     let sessions = store.raw_scalar("SELECT COUNT(*) FROM sessions");
     assert_eq!(sessions, 0);
     cleanup(&path);
@@ -259,7 +269,7 @@ async fn tool_result_updates_tool_call_state() {
             call: tool_call_record(),
         },
         AuthoritativeEvent::ToolResultRecorded {
-            entry: tool_result_entry("e1", "e0", "call-1", true),
+            entry: tool_result_entry("e1", None, "call-1", true),
             call_id: ToolCallId::from("call-1"),
             synthesized: false,
         },
@@ -423,6 +433,7 @@ fn assistant_with_call(id: &str, call_id: &str, parent: Option<&str>) -> EntryRe
     EntryRecord {
         entry_id: EntryId::from(id),
         parent_entry_id: parent.map(EntryId::from),
+        branch_id: main_branch_id(),
         message: Message::Assistant {
             blocks: vec![kaynine_core::message::ContentBlock::ToolCall {
                 id: ToolCallId::from(call_id),
@@ -700,6 +711,7 @@ async fn recovered_multi_call_chain_validates() {
     let assistant_two_calls = EntryRecord {
         entry_id: EntryId::from("a1"),
         parent_entry_id: Some(EntryId::from("e0")),
+        branch_id: main_branch_id(),
         message: Message::Assistant {
             blocks: vec![
                 kaynine_core::message::ContentBlock::ToolCall {
@@ -827,6 +839,7 @@ async fn blob_dedup_and_load() {
         entry: EntryRecord {
             entry_id: EntryId::from("e1"),
             parent_entry_id: None,
+            branch_id: main_branch_id(),
             message: Message::User {
                 blocks: vec![kaynine_core::message::ContentBlock::Image {
                     media_type: "image/png".to_string(),
@@ -1095,7 +1108,7 @@ async fn event_log_matches_projection() {
             entry: assistant_with_call("a1", "call-1", Some("e1")),
         },
         AuthoritativeEvent::ToolResultRecorded {
-            entry: tool_result_entry("r1", "a1", "call-1", false),
+            entry: tool_result_entry("r1", Some("a1"), "call-1", false),
             call_id: ToolCallId::from("call-1"),
             synthesized: false,
         },
@@ -1169,6 +1182,7 @@ async fn blob_atomic_with_first_reference() {
                 entry: EntryRecord {
                     entry_id: EntryId::from("img-1"),
                     parent_entry_id: None,
+                    branch_id: main_branch_id(),
                     message: Message::User {
                         blocks: vec![kaynine_core::message::ContentBlock::Image {
                             media_type: "image/png".to_string(),
@@ -1196,6 +1210,7 @@ async fn blob_atomic_with_first_reference() {
                 entry: EntryRecord {
                     entry_id: EntryId::from("img-2"),
                     parent_entry_id: Some(EntryId::from("img-1")),
+                    branch_id: main_branch_id(),
                     message: Message::User {
                         blocks: vec![kaynine_core::message::ContentBlock::Image {
                             media_type: "image/png".to_string(),
@@ -1263,4 +1278,122 @@ async fn steer_lifecycle_queued_applied_unapplied() {
         .find(|s| s.steer_id == "steer-stranded")
         .expect("stranded steer");
     assert_eq!(unapplied.state, SteerState::Unapplied);
+}
+
+// ---------- Review fixes: branch-targeted appends, atomic command results ----------
+
+#[tokio::test]
+async fn append_after_fork_at_head_does_not_move_source_branch() {
+    // Fork taken at the source branch's current head makes both branches
+    // share that head; appending to the fork must not drag the source
+    // branch's head along (and vice versa).
+    let store = new_session_with_lease().await;
+    store
+        .append_events(
+            &session_id(),
+            0,
+            &owner(),
+            vec![AuthoritativeEvent::UserMessageAccepted {
+                entry: user_entry("e0", None),
+            }],
+            vec![],
+        )
+        .await
+        .expect("append e0");
+
+    let outcome = store
+        .fork_branch(fork_request(1, "e0", "branch-fork-1"))
+        .await
+        .expect("fork at head");
+    match &outcome {
+        ForkOutcome::Forked { branch, .. } => {
+            assert_eq!(branch.head_entry_id, Some(EntryId::from("e0")));
+        }
+        other => panic!("expected forked, got {other:?}"),
+    }
+
+    // Append onto the fork branch at the shared head.
+    let forked = BranchId::from("branch-fork-1");
+    store
+        .append_events(
+            &session_id(),
+            2, // revision after the fork event
+            &owner(),
+            vec![AuthoritativeEvent::UserMessageAccepted {
+                entry: user_entry_on("e1", Some("e0"), forked.clone()),
+            }],
+            vec![],
+        )
+        .await
+        .expect("append on fork branch");
+
+    let branches = store.list_branches(&session_id()).await.expect("branches");
+    let fork = branches
+        .iter()
+        .find(|b| b.branch_id == forked)
+        .expect("fork branch");
+    let main = branches
+        .iter()
+        .find(|b| b.branch_id == main_branch_id())
+        .expect("main branch");
+    assert_eq!(fork.head_entry_id, Some(EntryId::from("e1")));
+    // The source branch keeps its own head.
+    assert_eq!(main.head_entry_id, Some(EntryId::from("e0")));
+}
+
+#[tokio::test]
+async fn create_session_command_result_is_atomic() {
+    let (store, path) = fresh_store().await;
+    let command = CommandRecord {
+        command_id: "cmd-atomic-create".to_string(),
+        kind: "create_session".to_string(),
+        request_hash: "hash-a".to_string(),
+        result: None,
+    };
+    let mut request = create_request();
+    request.command = Some(command.clone());
+    let first = store.create_session(request.clone()).await.expect("create");
+
+    // The result row is already populated right after the first call: the
+    // command result committed in the same transaction as the session.
+    let stored = store
+        .raw_strings("SELECT result FROM command_results WHERE command_id = 'cmd-atomic-create'");
+    assert_eq!(stored.len(), 1);
+    let value: serde_json::Value = serde_json::from_str(&stored[0]).expect("result json");
+    let record: kaynine_core::store::SessionRecord =
+        serde_json::from_value(value).expect("stored SessionRecord");
+    assert_eq!(record, first);
+
+    // Retry replays the stored record instead of failing on "session exists".
+    let second = store.create_session(request).await.expect("replay");
+    assert_eq!(first, second);
+    assert_eq!(store.list_sessions().await.expect("list").len(), 1);
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn fork_command_result_is_atomic() {
+    let store = store_with_chain().await;
+    let command = CommandRecord {
+        command_id: "cmd-atomic-fork".to_string(),
+        kind: "fork_branch".to_string(),
+        request_hash: "hash-a".to_string(),
+        result: None,
+    };
+    let mut request = fork_request(3, "e2", "branch-fork-1");
+    request.command = Some(command.clone());
+    store.fork_branch(request.clone()).await.expect("fork");
+
+    // The fork result committed atomically with the fork itself.
+    let stored = store
+        .raw_strings("SELECT result FROM command_results WHERE command_id = 'cmd-atomic-fork'");
+    assert_eq!(stored.len(), 1);
+    let value: serde_json::Value = serde_json::from_str(&stored[0]).expect("result json");
+    assert_eq!(value["forked"], serde_json::json!(true));
+    assert_eq!(value["branch_id"], serde_json::json!("branch-fork-1"));
+
+    // A retry with the same command id still surfaces as an idempotency
+    // conflict (a fork outcome cannot be replayed; the caller re-reads).
+    let result = store.fork_branch(request).await;
+    assert_eq!(result.unwrap_err(), KaynineError::IdempotencyConflict);
 }
