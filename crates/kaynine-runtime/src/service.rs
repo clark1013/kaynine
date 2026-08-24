@@ -9,6 +9,7 @@ use kaynine_core::error::KaynineError;
 use kaynine_core::event::{EventEnvelope, RealtimeEvent};
 use kaynine_core::ids::{BranchId, ModelId, RunId, SessionId};
 use kaynine_core::message::ContentBlock;
+use kaynine_core::policy::Policy;
 use kaynine_core::provider::{
     CredentialProvider, ModelCapabilities, ModelProvider, ReasoningLevel, TokenCounter,
 };
@@ -47,6 +48,13 @@ pub struct StartRunRequest {
     pub tools: Vec<Arc<dyn Tool>>,
     pub budget: BudgetPolicy,
     pub max_turns: Option<u32>,
+    /// Policy gate evaluated before every tool execution (SPEC §8). Defaults
+    /// to `AllowAllPolicy` for trusted hosts.
+    pub policy: Arc<dyn Policy>,
+    /// When set, the run gets an InteractiveApprovalHandler with this
+    /// per-decision timeout; Ask decisions wait for `resolve_approval`.
+    /// None → approval mode DisabledFailClosed: Ask fails closed.
+    pub approval_timeout: Option<Duration>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -156,6 +164,39 @@ pub struct UpdateSessionRequest {
     pub metadata: Option<serde_json::Value>,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SteerRequest {
+    pub command_id: String,
+    pub session_id: SessionId,
+    pub run_id: RunId,
+    pub content: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SteerAccepted {
+    pub steer_id: String,
+    pub revision: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ApprovalResolution {
+    pub command_id: String,
+    pub session_id: SessionId,
+    pub run_id: RunId,
+    pub call_id: kaynine_core::ids::ToolCallId,
+    pub approved: bool,
+}
+
+/// Result of submitting an approval decision (SPEC §8.3): Delivered reached a
+/// live waiter; Expired arrived after the deadline lapsed; NotFound is an
+/// unknown or already-resolved call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ApprovalOutcome {
+    Delivered,
+    Expired,
+    NotFound,
+}
+
 impl AgentRuntime {
     pub fn new(store: Arc<dyn SessionStore>) -> Self {
         Self {
@@ -256,6 +297,29 @@ impl AgentRuntime {
             pending_snapshot: Some(Box::new(snapshot)),
             resynced: false,
         })
+    }
+
+    pub async fn steer(&self, request: SteerRequest) -> Result<SteerAccepted, KaynineError> {
+        self.check_shutting_down()?;
+        let session_id = request.session_id.clone();
+        self.with_actor(&session_id, move |reply| ActorCommand::Steer {
+            request: request.clone(),
+            reply,
+        })
+        .await
+    }
+
+    pub async fn resolve_approval(
+        &self,
+        request: ApprovalResolution,
+    ) -> Result<ApprovalOutcome, KaynineError> {
+        self.check_shutting_down()?;
+        let session_id = request.session_id.clone();
+        self.with_actor(&session_id, move |reply| ActorCommand::ResolveApproval {
+            request: request.clone(),
+            reply,
+        })
+        .await
     }
 
     pub async fn update_session(

@@ -10,6 +10,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
+#[derive(Clone)]
 pub struct PolicyRequest {
     pub call: PreparedToolCall,
     pub session_id: SessionId,
