@@ -166,10 +166,9 @@ impl SessionStore for SqliteStore {
         .await
     }
 
-    async fn fork_branch(&self, _request: ForkRequest) -> Result<ForkOutcome, KaynineError> {
-        Err(KaynineError::Store(StoreError::Internal(
-            "fork_branch not implemented yet".to_string(),
-        )))
+    async fn fork_branch(&self, request: ForkRequest) -> Result<ForkOutcome, KaynineError> {
+        let inner = self.inner.clone();
+        run_blocking(inner, move |conn| append::fork_branch(conn, &request)).await
     }
 
     async fn record_command(&self, command: CommandRecord) -> Result<CommandOutcome, KaynineError> {

@@ -301,6 +301,284 @@ async fn atomicity_on_invalid_reference() {
     assert_eq!(store.raw_scalar("SELECT COUNT(*) FROM tool_calls"), 0);
 }
 
+// ---------- Task 4: command idempotency, blobs, fork ----------
+
+#[tokio::test]
+async fn command_idempotency_duplicate_and_conflict() {
+    let (store, path) = fresh_store().await;
+    let command = CommandRecord {
+        command_id: "cmd-1".to_string(),
+        kind: "create_session".to_string(),
+        request_hash: "hash-a".to_string(),
+        result: None,
+    };
+    assert_eq!(
+        store.record_command(command.clone()).await.expect("record"),
+        CommandOutcome::Accepted
+    );
+    assert_eq!(
+        store.record_command(command.clone()).await.expect("record"),
+        CommandOutcome::Accepted
+    );
+    store
+        .complete_command("cmd-1", serde_json::json!({"ok": true}))
+        .await
+        .expect("complete");
+    match store.record_command(command.clone()).await.expect("record") {
+        CommandOutcome::Duplicate(record) => {
+            assert_eq!(record.result, Some(serde_json::json!({"ok": true})));
+        }
+        other => panic!("expected duplicate, got {other:?}"),
+    }
+
+    let conflicting = CommandRecord {
+        command_id: "cmd-1".to_string(),
+        kind: "fork_branch".to_string(),
+        request_hash: "hash-a".to_string(),
+        result: None,
+    };
+    assert_eq!(
+        store.record_command(conflicting).await.expect("record"),
+        CommandOutcome::Conflict
+    );
+    let conflicting = CommandRecord {
+        command_id: "cmd-1".to_string(),
+        kind: "create_session".to_string(),
+        request_hash: "hash-b".to_string(),
+        result: None,
+    };
+    assert_eq!(
+        store.record_command(conflicting).await.expect("record"),
+        CommandOutcome::Conflict
+    );
+    cleanup(&path);
+}
+
+#[tokio::test]
+async fn blob_dedup_and_load() {
+    let store = new_session_with_lease().await;
+    let reference = BinaryRef {
+        sha256: "abc123".to_string(),
+        byte_len: 5,
+    };
+    let bytes = b"hello".to_vec();
+    let events = vec![AuthoritativeEvent::UserMessageAccepted {
+        entry: EntryRecord {
+            entry_id: EntryId::from("e1"),
+            parent_entry_id: None,
+            message: Message::User {
+                blocks: vec![kaynine_core::message::ContentBlock::Image {
+                    media_type: "image/png".to_string(),
+                    data: reference.clone(),
+                }],
+            },
+        },
+    }];
+    store
+        .append_events(
+            &session_id(),
+            0,
+            &owner(),
+            events,
+            vec![(reference.clone(), bytes.clone())],
+        )
+        .await
+        .expect("append");
+    assert_eq!(store.raw_scalar("SELECT COUNT(*) FROM blobs"), 1);
+
+    let events = vec![AuthoritativeEvent::UserMessageAccepted {
+        entry: user_entry("e2", Some("e1")),
+    }];
+    store
+        .append_events(
+            &session_id(),
+            1,
+            &owner(),
+            events,
+            vec![(reference.clone(), bytes.clone())],
+        )
+        .await
+        .expect("append");
+    assert_eq!(store.raw_scalar("SELECT COUNT(*) FROM blobs"), 1);
+
+    let loaded = store.load_blob("abc123").await.expect("load");
+    assert_eq!(loaded, Some(bytes));
+    let missing = store.load_blob("missing").await.expect("load");
+    assert_eq!(missing, None);
+}
+
+fn fork_request(expected_revision: u64, from_entry: &str, new_branch: &str) -> ForkRequest {
+    ForkRequest {
+        command: None,
+        session_id: session_id(),
+        from_branch_id: BranchId::from("session-1_branch_main"),
+        from_entry_id: EntryId::from(from_entry),
+        new_branch_id: BranchId::from(new_branch),
+        expected_revision,
+        owner: owner(),
+    }
+}
+
+async fn store_with_chain() -> TempStore {
+    let store = new_session_with_lease().await;
+    let events = vec![
+        AuthoritativeEvent::UserMessageAccepted {
+            entry: user_entry("e1", None),
+        },
+        AuthoritativeEvent::UserMessageAccepted {
+            entry: user_entry("e2", Some("e1")),
+        },
+        AuthoritativeEvent::UserMessageAccepted {
+            entry: user_entry("e3", Some("e2")),
+        },
+    ];
+    store
+        .append_events(&session_id(), 0, &owner(), events, vec![])
+        .await
+        .expect("append");
+    store
+}
+
+#[tokio::test]
+async fn fork_to_ancestor_entry_succeeds() {
+    let store = store_with_chain().await;
+    let outcome = store
+        .fork_branch(fork_request(3, "e2", "branch-fork-1"))
+        .await
+        .expect("fork");
+    match outcome {
+        ForkOutcome::Forked {
+            branch,
+            new_revision,
+        } => {
+            assert_eq!(branch.branch_id, BranchId::from("branch-fork-1"));
+            assert_eq!(branch.head_entry_id, Some(EntryId::from("e2")));
+            assert!(!branch.needs_compaction);
+            assert_eq!(new_revision, 4);
+        }
+        other => panic!("expected forked, got {other:?}"),
+    }
+    let branches = store.list_branches(&session_id()).await.expect("branches");
+    assert_eq!(branches.len(), 2);
+    let fork = branches
+        .iter()
+        .find(|b| b.branch_id == BranchId::from("branch-fork-1"))
+        .expect("fork branch");
+    assert_eq!(fork.head_entry_id, Some(EntryId::from("e2")));
+    assert_eq!(store.raw_scalar("SELECT COUNT(*) FROM session_events"), 4);
+}
+
+#[tokio::test]
+async fn fork_rejects_non_ancestor() {
+    let store = store_with_chain().await;
+    let outcome = store
+        .fork_branch(fork_request(3, "ghost-entry", "branch-fork-1"))
+        .await
+        .expect("no error");
+    assert_eq!(outcome, ForkOutcome::NotAncestorOfHead);
+    assert_eq!(
+        store
+            .get_session(&session_id())
+            .await
+            .unwrap()
+            .unwrap()
+            .current_revision,
+        3
+    );
+}
+
+#[tokio::test]
+async fn fork_rejects_active_run() {
+    let store = new_session_with_lease().await;
+    store
+        .append_events(
+            &session_id(),
+            0,
+            &owner(),
+            vec![AuthoritativeEvent::RunStarted {
+                run: run_record(RunState::Running),
+            }],
+            vec![],
+        )
+        .await
+        .expect("append");
+    let outcome = store
+        .fork_branch(fork_request(1, "e0", "branch-fork-1"))
+        .await
+        .expect("no error");
+    assert_eq!(outcome, ForkOutcome::SessionBusy);
+}
+
+#[tokio::test]
+async fn fork_needs_compaction_when_summary_invalidated() {
+    let store = store_with_chain().await;
+    let summary = SummaryRecord {
+        summary_id: "summary-1".to_string(),
+        branch_id: BranchId::from("session-1_branch_main"),
+        covered_until_entry: EntryId::from("e3"),
+        text: "summary".to_string(),
+        source_hash: "hash".to_string(),
+        provider: ProviderId::from("anthropic"),
+        model: ModelId::from("model-1"),
+        prompt_version: "v1".to_string(),
+        usage: Usage {
+            input_tokens: 1,
+            output_tokens: 1,
+            cached_input_tokens: None,
+        },
+    };
+    store
+        .append_events(
+            &session_id(),
+            3,
+            &owner(),
+            vec![AuthoritativeEvent::SummaryCheckpoint { summary }],
+            vec![],
+        )
+        .await
+        .expect("append");
+
+    let outcome = store
+        .fork_branch(fork_request(4, "e2", "branch-fork-1"))
+        .await
+        .expect("fork");
+    match outcome {
+        ForkOutcome::Forked { branch, .. } => assert!(branch.needs_compaction),
+        other => panic!("expected forked, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn create_session_with_command_is_idempotent() {
+    let (store, path) = fresh_store().await;
+    let command = CommandRecord {
+        command_id: "cmd-create-1".to_string(),
+        kind: "create_session".to_string(),
+        request_hash: "hash-a".to_string(),
+        result: None,
+    };
+    let mut request = create_request();
+    request.command = Some(command.clone());
+    let first = store.create_session(request.clone()).await.expect("create");
+    let second = store
+        .create_session(request)
+        .await
+        .expect("create duplicate");
+    assert_eq!(first, second);
+    assert_eq!(store.list_sessions().await.expect("list").len(), 1);
+
+    let mut conflicting = create_request();
+    conflicting.command = Some(CommandRecord {
+        command_id: "cmd-create-1".to_string(),
+        kind: "create_session".to_string(),
+        request_hash: "different".to_string(),
+        result: None,
+    });
+    let result = store.create_session(conflicting).await;
+    assert_eq!(result.unwrap_err(), KaynineError::IdempotencyConflict);
+    cleanup(&path);
+}
+
 #[tokio::test]
 async fn steer_queued_and_applied_lifecycle() {
     let store = new_session_with_lease().await;

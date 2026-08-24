@@ -499,3 +499,166 @@ pub(crate) fn append_events(
         new_revision: revision,
     })
 }
+
+pub(crate) fn fork_branch(
+    conn: &mut Connection,
+    request: &ForkRequest,
+) -> Result<ForkOutcome, KaynineError> {
+    if let Some(command) = &request.command {
+        match record_command(conn, command)? {
+            CommandOutcome::Accepted => {}
+            // A duplicate fork cannot be replayed into a ForkOutcome; the
+            // caller must re-read state, so surface it as an idempotency error.
+            CommandOutcome::Duplicate(_) => return Err(KaynineError::IdempotencyConflict),
+            CommandOutcome::Conflict => return Err(KaynineError::IdempotencyConflict),
+        }
+    }
+
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(store_err)?;
+
+    let current_revision: Option<i64> = tx
+        .query_row(
+            "SELECT current_revision FROM sessions WHERE session_id = ?1",
+            [&request.session_id.0],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(store_err)?;
+    let Some(current_revision) = current_revision else {
+        tx.rollback().ok();
+        return Err(KaynineError::SessionNotFound);
+    };
+    if current_revision as u64 != request.expected_revision {
+        tx.rollback().ok();
+        return Ok(ForkOutcome::RevisionConflict {
+            current_revision: current_revision as u64,
+        });
+    }
+
+    match check_lease(&tx, &request.session_id, &request.owner)? {
+        // ForkOutcome has no LeaseExpired variant; expiry implies loss of
+        // holdership either way.
+        LeaseCheck::NotHolder | LeaseCheck::Expired => {
+            tx.rollback().ok();
+            return Ok(ForkOutcome::NotLeaseHolder);
+        }
+        LeaseCheck::Ok => {}
+    }
+
+    let running: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM runs WHERE session_id = ?1 AND state = 'Running'",
+            [&request.session_id.0],
+            |row| row.get(0),
+        )
+        .map_err(store_err)?;
+    if running > 0 {
+        tx.rollback().ok();
+        return Ok(ForkOutcome::SessionBusy);
+    }
+
+    let head_entry_id: Option<Option<String>> = tx
+        .query_row(
+            "SELECT head_entry_id FROM branches WHERE branch_id = ?1 AND session_id = ?2",
+            rusqlite::params![request.from_branch_id.0, request.session_id.0],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(store_err)?;
+    let Some(head_entry_id) = head_entry_id else {
+        tx.rollback().ok();
+        return Err(internal("from_branch not found"));
+    };
+
+    let head_path = walk_ancestors(&tx, head_entry_id)?;
+    if !head_path.contains(&request.from_entry_id.0) {
+        tx.rollback().ok();
+        return Ok(ForkOutcome::NotAncestorOfHead);
+    }
+    let fork_path = walk_ancestors(&tx, Some(request.from_entry_id.0.clone()))?;
+
+    let mut stmt = tx
+        .prepare("SELECT covered_until_entry FROM summaries WHERE branch_id = ?1")
+        .map_err(store_err)?;
+    let covered: Vec<String> = stmt
+        .query_map([&request.from_branch_id.0], |row| row.get(0))
+        .map_err(store_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(store_err)?;
+    drop(stmt);
+    let needs_compaction = covered.iter().any(|entry| !fork_path.contains(entry));
+
+    let now = now_unix(&tx)?;
+    let branch = BranchRecord {
+        branch_id: BranchId(request.new_branch_id.0.clone()),
+        session_id: SessionId(request.session_id.0.clone()),
+        head_entry_id: Some(EntryId(request.from_entry_id.0.clone())),
+        needs_compaction,
+        created_at_unix: now,
+    };
+    let new_revision = current_revision as u64 + 1;
+    let event = AuthoritativeEvent::BranchForked {
+        new_branch: branch.clone(),
+        from_branch_id: BranchId(request.from_branch_id.0.clone()),
+        from_entry_id: Some(EntryId(request.from_entry_id.0.clone())),
+    };
+    tx.execute(
+        "INSERT INTO session_events (session_id, revision, payload) VALUES (?1, ?2, ?3)",
+        rusqlite::params![
+            request.session_id.0,
+            new_revision as i64,
+            serde_json::to_string(&event).map_err(|e| internal(e.to_string()))?
+        ],
+    )
+    .map_err(store_err)?;
+    insert_branch_row(&tx, &branch)?;
+    tx.execute(
+        "UPDATE sessions SET current_revision = ?1, updated_at_unix = ?2 WHERE session_id = ?3",
+        rusqlite::params![new_revision as i64, now, request.session_id.0],
+    )
+    .map_err(store_err)?;
+    tx.commit().map_err(store_err)?;
+
+    if let Some(command) = &request.command {
+        complete_command(
+            conn,
+            &command.command_id,
+            serde_json::json!({"forked": true, "branch_id": branch.branch_id.0}),
+        )?;
+    }
+    Ok(ForkOutcome::Forked {
+        branch,
+        new_revision,
+    })
+}
+
+fn walk_ancestors(
+    tx: &rusqlite::Transaction<'_>,
+    from: Option<String>,
+) -> Result<Vec<String>, KaynineError> {
+    let mut path = Vec::new();
+    let mut current = from;
+    while let Some(id) = current {
+        if path.len() > 10_000 {
+            return Err(internal(
+                "entry chain exceeds 10000 entries; cycle suspected",
+            ));
+        }
+        let parent: Option<Option<String>> = tx
+            .query_row(
+                "SELECT parent_entry_id FROM entries WHERE entry_id = ?1",
+                [&id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(store_err)?;
+        let Some(parent) = parent else {
+            return Err(internal(format!("entry not found: {id}")));
+        };
+        path.push(id.clone());
+        current = parent;
+    }
+    Ok(path)
+}
