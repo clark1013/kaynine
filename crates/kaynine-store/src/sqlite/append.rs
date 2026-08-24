@@ -1,0 +1,501 @@
+use crate::sqlite::connection::{get_session, internal, now_unix, state_to_str, store_err};
+use kaynine_core::error::KaynineError;
+use kaynine_core::ids::{BranchId, EntryId, SessionId};
+use kaynine_core::message::BinaryRef;
+use kaynine_core::store::{
+    AppendOutcome, AuthoritativeEvent, BranchRecord, CommandOutcome, CommandRecord,
+    CreateSessionRequest, EntryRecord, ForkOutcome, ForkRequest, LeaseOwner, SessionRecord,
+    ToolCallState,
+};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior};
+
+pub(crate) const DEFAULT_BRANCH_SUFFIX: &str = "_branch_main";
+
+pub(crate) fn create_session(
+    conn: &mut Connection,
+    request: &CreateSessionRequest,
+) -> Result<SessionRecord, KaynineError> {
+    if let Some(command) = &request.command {
+        match record_command(conn, command)? {
+            CommandOutcome::Accepted => {}
+            CommandOutcome::Duplicate(record) => {
+                if let Some(result) = record.result {
+                    return serde_json::from_value(result).map_err(|e| internal(e.to_string()));
+                }
+                return Err(internal("duplicate command without stored result"));
+            }
+            CommandOutcome::Conflict => return Err(KaynineError::IdempotencyConflict),
+        }
+    }
+
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(store_err)?;
+    let now = now_unix(&tx)?;
+    let inserted = tx
+        .execute(
+            "INSERT INTO sessions (session_id, definition_id, definition_version, default_model, \
+             created_at_unix, updated_at_unix, current_revision, metadata) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5, 0, ?6)",
+            rusqlite::params![
+                request.session_id.0,
+                request.definition_id,
+                request.definition_version,
+                request.default_model.0,
+                now,
+                serde_json::to_string(&request.metadata).map_err(|e| internal(e.to_string()))?,
+            ],
+        )
+        .map_err(|e| match e {
+            rusqlite::Error::SqliteFailure(failure, _)
+                if failure.code == ErrorCode::ConstraintViolation =>
+            {
+                internal("session exists")
+            }
+            other => store_err(other),
+        })?;
+    if inserted != 1 {
+        return Err(internal("session exists"));
+    }
+    tx.execute(
+        "INSERT INTO branches (branch_id, session_id, head_entry_id, needs_compaction, created_at_unix) \
+         VALUES (?1, ?2, NULL, 0, ?3)",
+        rusqlite::params![
+            format!("{}{}", request.session_id.0, DEFAULT_BRANCH_SUFFIX),
+            request.session_id.0,
+            now
+        ],
+    )
+    .map_err(store_err)?;
+    tx.commit().map_err(store_err)?;
+
+    let record = get_session(conn, &request.session_id)?
+        .ok_or_else(|| internal("session missing after insert"))?;
+
+    if let Some(command) = &request.command {
+        complete_command(
+            conn,
+            &command.command_id,
+            serde_json::to_value(&record).map_err(|e| internal(e.to_string()))?,
+        )?;
+    }
+    Ok(record)
+}
+
+pub(crate) fn record_command(
+    conn: &Connection,
+    command: &CommandRecord,
+) -> Result<CommandOutcome, KaynineError> {
+    // Result is always stored as NULL first; the caller completes it after success.
+    let insert = conn.execute(
+        "INSERT INTO command_results (command_id, kind, request_hash, result) VALUES (?1, ?2, ?3, NULL)",
+        rusqlite::params![command.command_id, command.kind, command.request_hash],
+    );
+    match insert {
+        Ok(_) => Ok(CommandOutcome::Accepted),
+        Err(rusqlite::Error::SqliteFailure(failure, _))
+            if failure.code == ErrorCode::ConstraintViolation =>
+        {
+            let stored: Option<(String, String, Option<String>)> = conn
+                .query_row(
+                    "SELECT kind, request_hash, result FROM command_results WHERE command_id = ?1",
+                    [&command.command_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .map_err(store_err)?;
+            let Some((kind, request_hash, result)) = stored else {
+                return Err(internal("command row missing after conflict"));
+            };
+            if kind != command.kind || request_hash != command.request_hash {
+                return Ok(CommandOutcome::Conflict);
+            }
+            match result {
+                None => Ok(CommandOutcome::Accepted),
+                Some(text) => {
+                    let value = serde_json::from_str(&text).map_err(|e| internal(e.to_string()))?;
+                    Ok(CommandOutcome::Duplicate(CommandRecord {
+                        command_id: command.command_id.clone(),
+                        kind,
+                        request_hash,
+                        result: Some(value),
+                    }))
+                }
+            }
+        }
+        Err(e) => Err(store_err(e)),
+    }
+}
+
+pub(crate) fn complete_command(
+    conn: &Connection,
+    command_id: &str,
+    result: serde_json::Value,
+) -> Result<(), KaynineError> {
+    let updated = conn
+        .execute(
+            "UPDATE command_results SET result = ?1 WHERE command_id = ?2",
+            rusqlite::params![
+                serde_json::to_string(&result).map_err(|e| internal(e.to_string()))?,
+                command_id
+            ],
+        )
+        .map_err(store_err)?;
+    if updated != 1 {
+        return Err(internal(format!("command not found: {command_id}")));
+    }
+    Ok(())
+}
+
+pub(crate) fn load_blob(conn: &Connection, sha256: &str) -> Result<Option<Vec<u8>>, KaynineError> {
+    conn.query_row(
+        "SELECT data FROM blobs WHERE sha256 = ?1",
+        [sha256],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(store_err)
+}
+
+enum LeaseCheck {
+    Ok,
+    NotHolder,
+    Expired,
+}
+
+fn check_lease(
+    tx: &rusqlite::Transaction<'_>,
+    session_id: &SessionId,
+    owner: &LeaseOwner,
+) -> Result<LeaseCheck, KaynineError> {
+    let stored: Option<(String, i64, i64)> = tx
+        .query_row(
+            "SELECT owner_id, generation, expires_at_unix FROM writer_leases WHERE session_id = ?1",
+            [&session_id.0],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(store_err)?;
+    let Some((owner_id, generation, expires_at)) = stored else {
+        return Ok(LeaseCheck::NotHolder);
+    };
+    if owner_id != owner.owner_id || generation as u64 != owner.generation {
+        return Ok(LeaseCheck::NotHolder);
+    }
+    let now = now_unix(tx)?;
+    if expires_at < now {
+        return Ok(LeaseCheck::Expired);
+    }
+    Ok(LeaseCheck::Ok)
+}
+
+fn insert_entry(
+    tx: &rusqlite::Transaction<'_>,
+    session_id: &SessionId,
+    entry: &EntryRecord,
+) -> Result<(), KaynineError> {
+    let payload = serde_json::to_string(entry).map_err(|e| internal(e.to_string()))?;
+    tx.execute(
+        "INSERT INTO entries (entry_id, session_id, parent_entry_id, payload) VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params![entry.entry_id.0, session_id.0, entry.parent_entry_id.as_ref().map(|i| i.0.clone()), payload],
+    )
+    .map_err(store_err)?;
+    // Entries carry no branch column: the owning branch is the one whose head
+    // equals this entry's parent (or whose head is NULL for a root entry).
+    tx.execute(
+        "UPDATE branches SET head_entry_id = ?1 WHERE session_id = ?2 \
+         AND (head_entry_id = ?3 OR (head_entry_id IS NULL AND ?3 IS NULL))",
+        rusqlite::params![
+            entry.entry_id.0,
+            session_id.0,
+            entry.parent_entry_id.as_ref().map(|i| i.0.clone()),
+        ],
+    )
+    .map_err(store_err)?;
+    Ok(())
+}
+
+fn insert_branch_row(
+    tx: &rusqlite::Transaction<'_>,
+    branch: &BranchRecord,
+) -> Result<(), KaynineError> {
+    tx.execute(
+        "INSERT INTO branches (branch_id, session_id, head_entry_id, needs_compaction, created_at_unix) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        rusqlite::params![
+            branch.branch_id.0,
+            branch.session_id.0,
+            branch.head_entry_id.as_ref().map(|i| i.0.clone()),
+            branch.needs_compaction as i64,
+            branch.created_at_unix
+        ],
+    )
+    .map_err(store_err)?;
+    Ok(())
+}
+
+fn apply_event(
+    tx: &rusqlite::Transaction<'_>,
+    session_id: &SessionId,
+    event: &AuthoritativeEvent,
+) -> Result<(), KaynineError> {
+    match event {
+        AuthoritativeEvent::UserMessageAccepted { entry }
+        | AuthoritativeEvent::AssistantMessagePersisted { entry } => {
+            insert_entry(tx, session_id, entry)
+        }
+        AuthoritativeEvent::ToolResultRecorded {
+            entry,
+            call_id,
+            synthesized: _,
+        } => {
+            insert_entry(tx, session_id, entry)?;
+            let is_error = match &entry.message {
+                kaynine_core::message::Message::ToolResult { results } => results
+                    .iter()
+                    .find(|payload| &payload.call_id == call_id)
+                    .map(|payload| payload.is_error)
+                    .unwrap_or(false),
+                _ => false,
+            };
+            let state = state_to_str(if is_error {
+                &ToolCallState::Failed
+            } else {
+                &ToolCallState::Succeeded
+            })?;
+            tx.execute(
+                "UPDATE tool_calls SET state = ?1 WHERE call_id = ?2",
+                rusqlite::params![state, call_id.0],
+            )
+            .map_err(store_err)?;
+            Ok(())
+        }
+        AuthoritativeEvent::RunStarted { run } => {
+            tx.execute(
+                "INSERT INTO runs (run_id, session_id, branch_id, state, model, reasoning, failure, started_at_unix) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                rusqlite::params![
+                    run.run_id.0,
+                    run.session_id.0,
+                    run.branch_id.0,
+                    state_to_str(&run.state)?,
+                    run.model.0,
+                    serde_json::to_string(&run.reasoning).map_err(|e| internal(e.to_string()))?,
+                    match &run.failure {
+                        Some(failure) => Some(
+                            serde_json::to_string(failure)
+                                .map_err(|e| internal(e.to_string()))?,
+                        ),
+                        None => None,
+                    },
+                    run.started_at_unix
+                ],
+            )
+            .map_err(store_err)?;
+            Ok(())
+        }
+        AuthoritativeEvent::RunTerminal {
+            run_id,
+            state,
+            failure,
+        } => {
+            tx.execute(
+                "UPDATE runs SET state = ?1, failure = ?2 WHERE run_id = ?3",
+                rusqlite::params![
+                    state_to_str(state)?,
+                    match failure {
+                        Some(f) => {
+                            Some(serde_json::to_string(f).map_err(|e| internal(e.to_string()))?)
+                        }
+                        None => None,
+                    },
+                    run_id.0
+                ],
+            )
+            .map_err(store_err)?;
+            Ok(())
+        }
+        AuthoritativeEvent::ToolCallPlanned { call } => {
+            tx.execute(
+                "INSERT INTO tool_calls (call_id, run_id, turn, name, arguments, state) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![
+                    call.call_id.0,
+                    call.run_id.0,
+                    call.turn,
+                    call.name,
+                    serde_json::to_string(&call.arguments).map_err(|e| internal(e.to_string()))?,
+                    state_to_str(&call.state)?
+                ],
+            )
+            .map_err(store_err)?;
+            Ok(())
+        }
+        AuthoritativeEvent::ApprovalRequested {
+            call_id,
+            deadline_unix,
+        } => {
+            tx.execute(
+                "INSERT OR REPLACE INTO approval_records (call_id, state, deadline_unix, payload) \
+                 VALUES (?1, 'waiting', ?2, ?3)",
+                rusqlite::params![
+                    call_id.0,
+                    deadline_unix,
+                    serde_json::to_string(&serde_json::json!({ "call_id": call_id.0 }))
+                        .map_err(|e| internal(e.to_string()))?
+                ],
+            )
+            .map_err(store_err)?;
+            Ok(())
+        }
+        AuthoritativeEvent::ApprovalResolved { call_id, approved } => {
+            tx.execute(
+                "UPDATE approval_records SET state = ?1 WHERE call_id = ?2",
+                rusqlite::params![if *approved { "resolved" } else { "denied" }, call_id.0],
+            )
+            .map_err(store_err)?;
+            Ok(())
+        }
+        AuthoritativeEvent::SteerQueued { steer } => {
+            tx.execute(
+                "INSERT INTO queued_inputs (steer_id, session_id, content, state, received_at_unix) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![
+                    steer.steer_id,
+                    steer.session_id.0,
+                    steer.content,
+                    serde_json::to_string(&steer.state).map_err(|e| internal(e.to_string()))?,
+                    steer.received_at_unix
+                ],
+            )
+            .map_err(store_err)?;
+            Ok(())
+        }
+        AuthoritativeEvent::SteerApplied { steer_id, entry } => {
+            insert_entry(tx, session_id, entry)?;
+            tx.execute(
+                "UPDATE queued_inputs SET state = ?1 WHERE steer_id = ?2",
+                rusqlite::params![
+                    serde_json::to_string(&kaynine_core::store::SteerState::Applied {
+                        entry_id: entry.entry_id.clone()
+                    })
+                    .map_err(|e| internal(e.to_string()))?,
+                    steer_id
+                ],
+            )
+            .map_err(store_err)?;
+            Ok(())
+        }
+        AuthoritativeEvent::BranchForked { new_branch, .. } => insert_branch_row(tx, new_branch),
+        AuthoritativeEvent::SummaryCheckpoint { summary } => {
+            tx.execute(
+                "INSERT INTO summaries (summary_id, branch_id, covered_until_entry, payload) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![
+                    summary.summary_id,
+                    summary.branch_id.0,
+                    summary.covered_until_entry.0,
+                    serde_json::to_string(summary).map_err(|e| internal(e.to_string()))?
+                ],
+            )
+            .map_err(store_err)?;
+            tx.execute(
+                "UPDATE branches SET needs_compaction = 0 WHERE branch_id = ?1",
+                [&summary.branch_id.0],
+            )
+            .map_err(store_err)?;
+            Ok(())
+        }
+        AuthoritativeEvent::ModelChanged {
+            model,
+            reasoning: _,
+        } => {
+            tx.execute(
+                "UPDATE sessions SET default_model = ?1, updated_at_unix = (SELECT unixepoch()) WHERE session_id = ?2",
+                rusqlite::params![model.0, session_id.0],
+            )
+            .map_err(store_err)?;
+            Ok(())
+        }
+        AuthoritativeEvent::TurnStarted { .. }
+        | AuthoritativeEvent::TurnCompleted { .. }
+        | AuthoritativeEvent::PermissionDecided { .. } => Ok(()),
+    }
+}
+
+pub(crate) fn append_events(
+    conn: &mut Connection,
+    session_id: &SessionId,
+    expected_revision: u64,
+    owner: &LeaseOwner,
+    events: &[AuthoritativeEvent],
+    blobs: &[(BinaryRef, Vec<u8>)],
+) -> Result<AppendOutcome, KaynineError> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(store_err)?;
+
+    let current_revision: i64 = match tx
+        .query_row(
+            "SELECT current_revision FROM sessions WHERE session_id = ?1",
+            [&session_id.0],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(store_err)?
+    {
+        Some(revision) => revision,
+        None => {
+            tx.rollback().ok();
+            return Err(KaynineError::SessionNotFound);
+        }
+    };
+    if current_revision as u64 != expected_revision {
+        tx.rollback().ok();
+        return Ok(AppendOutcome::RevisionConflict {
+            current_revision: current_revision as u64,
+        });
+    }
+
+    match check_lease(&tx, session_id, owner)? {
+        LeaseCheck::NotHolder => {
+            tx.rollback().ok();
+            return Ok(AppendOutcome::NotLeaseHolder);
+        }
+        LeaseCheck::Expired => {
+            tx.rollback().ok();
+            return Ok(AppendOutcome::LeaseExpired);
+        }
+        LeaseCheck::Ok => {}
+    }
+
+    for (reference, data) in blobs {
+        tx.execute(
+            "INSERT OR IGNORE INTO blobs (sha256, byte_len, data) VALUES (?1, ?2, ?3)",
+            rusqlite::params![reference.sha256, reference.byte_len, data],
+        )
+        .map_err(store_err)?;
+    }
+
+    let mut revision = current_revision as u64;
+    for event in events {
+        revision += 1;
+        let payload = serde_json::to_string(event).map_err(|e| internal(e.to_string()))?;
+        tx.execute(
+            "INSERT INTO session_events (session_id, revision, payload) VALUES (?1, ?2, ?3)",
+            rusqlite::params![session_id.0, revision as i64, payload],
+        )
+        .map_err(store_err)?;
+        apply_event(&tx, session_id, event)?;
+    }
+
+    tx.execute(
+        "UPDATE sessions SET current_revision = ?1, updated_at_unix = (SELECT unixepoch()) WHERE session_id = ?2",
+        rusqlite::params![revision as i64, session_id.0],
+    )
+    .map_err(store_err)?;
+    tx.commit().map_err(store_err)?;
+    Ok(AppendOutcome::Appended {
+        new_revision: revision,
+    })
+}

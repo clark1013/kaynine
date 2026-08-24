@@ -1,10 +1,18 @@
+mod append;
 mod connection;
 mod schema;
 
 #[cfg(test)]
 mod tests;
 
-use kaynine_core::error::KaynineError;
+use kaynine_core::error::{KaynineError, StoreError};
+use kaynine_core::ids::{EntryId, RunId, SessionId};
+use kaynine_core::message::BinaryRef;
+use kaynine_core::store::{
+    AppendOutcome, AuthoritativeEvent, CommandOutcome, CommandRecord, CreateSessionRequest,
+    EntryRecord, ForkOutcome, ForkRequest, LeaseOwner, RecoveryReport, SessionRecord, SessionStore,
+    SteerRecord, ToolCallRecord,
+};
 use rusqlite::Connection;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -19,16 +27,6 @@ impl SqliteStore {
         Ok(Self {
             inner: Arc::new(Mutex::new(conn)),
         })
-    }
-
-    pub async fn migrate(&self) -> Result<(), KaynineError> {
-        let inner = self.inner.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut conn = inner.lock().expect("connection mutex poisoned");
-            schema::migrate(&mut conn)
-        })
-        .await
-        .map_err(|_| KaynineError::Internal)?
     }
 
     #[cfg(test)]
@@ -49,5 +47,206 @@ impl SqliteStore {
         let conn = self.inner.lock().expect("connection mutex poisoned");
         conn.query_row(sql, [], |row| row.get(0))
             .expect("raw_string failed")
+    }
+}
+
+fn lock(
+    inner: &Arc<Mutex<Connection>>,
+) -> Result<std::sync::MutexGuard<'_, Connection>, KaynineError> {
+    inner
+        .lock()
+        .map_err(|_| KaynineError::Store(StoreError::Internal("connection mutex poisoned".into())))
+}
+
+async fn run_blocking<T, F>(inner: Arc<Mutex<Connection>>, f: F) -> Result<T, KaynineError>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut Connection) -> Result<T, KaynineError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let mut conn = lock(&inner)?;
+        f(&mut conn)
+    })
+    .await
+    .map_err(|_| KaynineError::Internal)?
+}
+
+#[async_trait::async_trait]
+impl SessionStore for SqliteStore {
+    async fn migrate(&self) -> Result<(), KaynineError> {
+        let inner = self.inner.clone();
+        run_blocking(inner, schema::migrate).await
+    }
+
+    async fn create_session(
+        &self,
+        request: CreateSessionRequest,
+    ) -> Result<SessionRecord, KaynineError> {
+        let inner = self.inner.clone();
+        run_blocking(inner, move |conn| append::create_session(conn, &request)).await
+    }
+
+    async fn list_sessions(&self) -> Result<Vec<SessionRecord>, KaynineError> {
+        let inner = self.inner.clone();
+        run_blocking(inner, |conn| connection::list_sessions(conn)).await
+    }
+
+    async fn get_session(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<SessionRecord>, KaynineError> {
+        let inner = self.inner.clone();
+        let session_id = session_id.clone();
+        run_blocking(inner, move |conn| {
+            connection::get_session(conn, &session_id)
+        })
+        .await
+    }
+
+    async fn list_branches(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Vec<kaynine_core::store::BranchRecord>, KaynineError> {
+        let inner = self.inner.clone();
+        let session_id = session_id.clone();
+        run_blocking(inner, move |conn| {
+            connection::list_branches(conn, &session_id)
+        })
+        .await
+    }
+
+    async fn load_chain(&self, head_entry_id: &EntryId) -> Result<Vec<EntryRecord>, KaynineError> {
+        let inner = self.inner.clone();
+        let head_entry_id = head_entry_id.clone();
+        run_blocking(inner, move |conn| {
+            connection::load_chain(conn, &head_entry_id)
+        })
+        .await
+    }
+
+    async fn list_tool_calls(&self, run_id: &RunId) -> Result<Vec<ToolCallRecord>, KaynineError> {
+        let inner = self.inner.clone();
+        let run_id = run_id.clone();
+        run_blocking(inner, move |conn| {
+            connection::list_tool_calls(conn, &run_id)
+        })
+        .await
+    }
+
+    async fn list_steers(&self, session_id: &SessionId) -> Result<Vec<SteerRecord>, KaynineError> {
+        let inner = self.inner.clone();
+        let session_id = session_id.clone();
+        run_blocking(inner, move |conn| {
+            connection::list_steers(conn, &session_id)
+        })
+        .await
+    }
+
+    async fn append_events(
+        &self,
+        session_id: &SessionId,
+        expected_revision: u64,
+        owner: &LeaseOwner,
+        events: Vec<AuthoritativeEvent>,
+        blobs: Vec<(BinaryRef, Vec<u8>)>,
+    ) -> Result<AppendOutcome, KaynineError> {
+        let inner = self.inner.clone();
+        let session_id = session_id.clone();
+        let owner = owner.clone();
+        run_blocking(inner, move |conn| {
+            append::append_events(
+                conn,
+                &session_id,
+                expected_revision,
+                &owner,
+                &events,
+                &blobs,
+            )
+        })
+        .await
+    }
+
+    async fn fork_branch(&self, _request: ForkRequest) -> Result<ForkOutcome, KaynineError> {
+        Err(KaynineError::Store(StoreError::Internal(
+            "fork_branch not implemented yet".to_string(),
+        )))
+    }
+
+    async fn record_command(&self, command: CommandRecord) -> Result<CommandOutcome, KaynineError> {
+        let inner = self.inner.clone();
+        run_blocking(inner, move |conn| append::record_command(conn, &command)).await
+    }
+
+    async fn complete_command(
+        &self,
+        command_id: &str,
+        result: serde_json::Value,
+    ) -> Result<(), KaynineError> {
+        let inner = self.inner.clone();
+        let command_id = command_id.to_string();
+        run_blocking(inner, move |conn| {
+            append::complete_command(conn, &command_id, result)
+        })
+        .await
+    }
+
+    async fn load_blob(&self, sha256: &str) -> Result<Option<Vec<u8>>, KaynineError> {
+        let inner = self.inner.clone();
+        let sha256 = sha256.to_string();
+        run_blocking(inner, move |conn| append::load_blob(conn, &sha256)).await
+    }
+
+    async fn acquire_lease(
+        &self,
+        session_id: &SessionId,
+        owner_id: &str,
+        ttl_secs: i64,
+    ) -> Result<LeaseOwner, KaynineError> {
+        let inner = self.inner.clone();
+        let session_id = session_id.clone();
+        let owner_id = owner_id.to_string();
+        run_blocking(inner, move |conn| {
+            connection::acquire_lease(conn, &session_id, &owner_id, ttl_secs)
+        })
+        .await
+    }
+
+    async fn renew_lease(
+        &self,
+        session_id: &SessionId,
+        owner: &LeaseOwner,
+        ttl_secs: i64,
+    ) -> Result<bool, KaynineError> {
+        let inner = self.inner.clone();
+        let session_id = session_id.clone();
+        let owner = owner.clone();
+        run_blocking(inner, move |conn| {
+            connection::renew_lease(conn, &session_id, &owner, ttl_secs)
+        })
+        .await
+    }
+
+    async fn release_lease(
+        &self,
+        session_id: &SessionId,
+        owner: &LeaseOwner,
+    ) -> Result<(), KaynineError> {
+        let inner = self.inner.clone();
+        let session_id = session_id.clone();
+        let owner = owner.clone();
+        run_blocking(inner, move |conn| {
+            connection::release_lease(conn, &session_id, &owner)
+        })
+        .await
+    }
+
+    async fn recover_session(
+        &self,
+        _session_id: &SessionId,
+        _owner: &LeaseOwner,
+    ) -> Result<RecoveryReport, KaynineError> {
+        Err(KaynineError::Store(StoreError::Internal(
+            "recovery transaction not implemented yet".to_string(),
+        )))
     }
 }
