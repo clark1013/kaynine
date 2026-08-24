@@ -4,12 +4,16 @@ use kaynine_core::event::RealtimeEvent;
 use kaynine_core::ids::{BranchId, ModelId, SessionId};
 use kaynine_core::message::{ContentBlock, FinishReason, Message};
 use kaynine_core::provider::{ModelCapabilities, ProviderEvent, ReasoningLevel};
-use kaynine_core::store::{CreateSessionRequest, RunState, SessionStore, ToolCallState};
-use kaynine_core::testing::{FakeCredentialProvider, FakeProvider, FakeTokenCounter, ScriptedTool};
+use kaynine_core::store::{
+    CreateSessionRequest, RunState, SessionStore, SteerState, ToolCallState,
+};
+use kaynine_core::testing::{
+    FakeCredentialProvider, FakeProvider, FakeTokenCounter, ScriptedPolicy, ScriptedTool,
+};
 use kaynine_core::tool::Tool;
 use kaynine_runtime::{
-    AgentRuntime, CancelOutcome, CancelRequest, ReleaseOutcome, StartRunRequest, SubscriptionItem,
-    UpdateSessionRequest,
+    AgentRuntime, ApprovalOutcome, ApprovalResolution, CancelOutcome, CancelRequest,
+    ReleaseOutcome, StartRunRequest, SteerRequest, SubscriptionItem, UpdateSessionRequest,
 };
 use kaynine_store::sqlite::SqliteStore;
 use std::path::PathBuf;
@@ -115,6 +119,8 @@ fn start_request(provider: Arc<FakeProvider>, tools: Vec<Arc<dyn Tool>>) -> Star
         tools,
         budget: BudgetPolicy::default(),
         max_turns: Some(4),
+        policy: std::sync::Arc::new(kaynine_core::policy::AllowAllPolicy),
+        approval_timeout: None,
     }
 }
 
@@ -662,4 +668,316 @@ async fn shutdown_cancels_active_and_releases() {
     let snapshot = runtime2.get_snapshot(&sid).await.expect("snapshot after");
     // user, run_started, turn_started, run_terminal.
     assert_eq!(snapshot.current_revision, 4);
+}
+
+fn cmd() -> String {
+    format!("cmd-{}", uuid::Uuid::new_v4())
+}
+
+async fn wait_run_completed(store: &Arc<SqliteStore>, run_id: &kaynine_core::ids::RunId) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let run = store.get_run(run_id).await.unwrap().expect("run row");
+        if run.state != RunState::Running {
+            assert_eq!(run.state, RunState::Completed);
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "run never completed"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// Reads subscription events until `pred` matches an event payload.
+async fn next_event<F>(
+    subscription: &mut kaynine_runtime::SessionSubscription,
+    pred: F,
+) -> RealtimeEvent
+where
+    F: Fn(&RealtimeEvent) -> bool,
+{
+    loop {
+        let item = tokio::time::timeout(Duration::from_secs(5), subscription.next())
+            .await
+            .expect("timed out waiting for subscription item")
+            .expect("stream closed");
+        match item {
+            SubscriptionItem::Event(envelope) => {
+                if pred(&envelope.payload) {
+                    return envelope.payload;
+                }
+            }
+            SubscriptionItem::Snapshot(_) | SubscriptionItem::ResyncRequired => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn interactive_approval_end_to_end() {
+    let (runtime, store, sid, _db) = setup().await;
+    let provider = Arc::new(FakeProvider::new(caps()));
+    provider.push_events(tool_call_events(&[("call-1", "echo", "{\"a\":1}")]));
+    provider.push_events(text_events("done"));
+
+    let mut subscription = runtime.watch_session(&sid).await.expect("watch");
+    let mut request = start_request(provider, vec![Arc::new(ScriptedTool::echo("echo"))]);
+    request.policy = Arc::new(ScriptedPolicy::ask());
+    request.approval_timeout = Some(Duration::from_secs(5));
+    let accepted = runtime
+        .start_run(request)
+        .await
+        .expect("start_run accepted");
+
+    // Persisted first, then broadcast: ApprovalPending reaches watchers.
+    let pending = next_event(&mut subscription, |e| {
+        matches!(e, RealtimeEvent::ApprovalPending { .. })
+    })
+    .await;
+    let RealtimeEvent::ApprovalPending {
+        call_id,
+        deadline_unix,
+    } = pending
+    else {
+        unreachable!()
+    };
+    assert_eq!(call_id, kaynine_core::ids::ToolCallId::from("call-1"));
+    assert!(deadline_unix > 0);
+
+    let outcome = runtime
+        .resolve_approval(ApprovalResolution {
+            command_id: cmd(),
+            session_id: sid.clone(),
+            run_id: accepted.run_id.clone(),
+            call_id,
+            approved: true,
+        })
+        .await
+        .expect("resolve");
+    assert_eq!(outcome, ApprovalOutcome::Delivered);
+
+    let resolved = next_event(&mut subscription, |e| {
+        matches!(e, RealtimeEvent::ApprovalResolved { .. })
+    })
+    .await;
+    assert_eq!(
+        resolved,
+        RealtimeEvent::ApprovalResolved {
+            call_id: kaynine_core::ids::ToolCallId::from("call-1"),
+            approved: true,
+        }
+    );
+
+    wait_run_completed(&store, &accepted.run_id).await;
+
+    // The approved tool actually executed (Succeeded, not denied).
+    let calls = store.list_tool_calls(&accepted.run_id).await.unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].state, ToolCallState::Succeeded);
+
+    // A second resolve for the same call is no longer deliverable.
+    let again = runtime
+        .resolve_approval(ApprovalResolution {
+            command_id: cmd(),
+            session_id: sid.clone(),
+            run_id: accepted.run_id.clone(),
+            call_id: kaynine_core::ids::ToolCallId::from("call-1"),
+            approved: true,
+        })
+        .await
+        .expect("second resolve");
+    assert_eq!(again, ApprovalOutcome::NotFound);
+}
+
+#[tokio::test]
+async fn approval_denied_blocks_tool() {
+    let (runtime, store, sid, _db) = setup().await;
+    let provider = Arc::new(FakeProvider::new(caps()));
+    provider.push_events(tool_call_events(&[("call-1", "echo", "{}")]));
+    provider.push_events(text_events("done"));
+
+    let mut subscription = runtime.watch_session(&sid).await.expect("watch");
+    let mut request = start_request(provider, vec![Arc::new(ScriptedTool::echo("echo"))]);
+    request.policy = Arc::new(ScriptedPolicy::ask());
+    request.approval_timeout = Some(Duration::from_secs(5));
+    let accepted = runtime
+        .start_run(request)
+        .await
+        .expect("start_run accepted");
+
+    let pending = next_event(&mut subscription, |e| {
+        matches!(e, RealtimeEvent::ApprovalPending { .. })
+    })
+    .await;
+    let RealtimeEvent::ApprovalPending { call_id, .. } = pending else {
+        unreachable!()
+    };
+
+    let outcome = runtime
+        .resolve_approval(ApprovalResolution {
+            command_id: cmd(),
+            session_id: sid.clone(),
+            run_id: accepted.run_id.clone(),
+            call_id,
+            approved: false,
+        })
+        .await
+        .expect("resolve");
+    assert_eq!(outcome, ApprovalOutcome::Delivered);
+
+    // Run completes with a structured permission-denied tool result.
+    wait_run_completed(&store, &accepted.run_id).await;
+    let snapshot = runtime.get_snapshot(&sid).await.unwrap();
+    let chain = &snapshot.chains[&main_branch_id()];
+    let denied = chain
+        .iter()
+        .find_map(|entry| match &entry.message {
+            Message::ToolResult { results } => Some(results.clone()),
+            _ => None,
+        })
+        .expect("denied tool result persisted");
+    assert!(denied[0].is_error);
+    assert!(
+        denied[0].text.contains("权限拒绝"),
+        "got: {}",
+        denied[0].text
+    );
+
+    let calls = store.list_tool_calls(&accepted.run_id).await.unwrap();
+    assert_eq!(calls[0].state, ToolCallState::Failed);
+}
+
+#[tokio::test]
+async fn approval_timeout_denies() {
+    let (runtime, store, sid, _db) = setup().await;
+    let provider = Arc::new(FakeProvider::new(caps()));
+    provider.push_events(tool_call_events(&[("call-1", "echo", "{}")]));
+    provider.push_events(text_events("done"));
+
+    let mut request = start_request(provider, vec![Arc::new(ScriptedTool::echo("echo"))]);
+    request.policy = Arc::new(ScriptedPolicy::ask());
+    request.approval_timeout = Some(Duration::from_millis(200));
+    let accepted = runtime
+        .start_run(request)
+        .await
+        .expect("start_run accepted");
+
+    // Never resolve: the handler times out and denies (fail closed).
+    wait_run_completed(&store, &accepted.run_id).await;
+    // Read the chain straight from the store: a snapshot would clear the
+    // actor's finished active-run entry that resolve_approval consults.
+    let branches = store.list_branches(&sid).await.unwrap();
+    let chain = store
+        .load_chain(branches[0].head_entry_id.as_ref().unwrap())
+        .await
+        .unwrap();
+    let denied = chain
+        .iter()
+        .find_map(|entry| match &entry.message {
+            Message::ToolResult { results } => Some(results.clone()),
+            _ => None,
+        })
+        .expect("timed-out tool result persisted");
+    assert!(denied[0].is_error);
+    assert!(
+        denied[0].text.contains("审批超时"),
+        "got: {}",
+        denied[0].text
+    );
+
+    // A late resolve maps to Expired.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let outcome = runtime
+        .resolve_approval(ApprovalResolution {
+            command_id: cmd(),
+            session_id: sid.clone(),
+            run_id: accepted.run_id.clone(),
+            call_id: kaynine_core::ids::ToolCallId::from("call-1"),
+            approved: true,
+        })
+        .await
+        .expect("late resolve");
+    assert_eq!(outcome, ApprovalOutcome::Expired);
+}
+
+#[tokio::test]
+async fn steer_mid_run_injection() {
+    let (runtime, store, sid, _db) = setup().await;
+    let provider = Arc::new(FakeProvider::new(caps()));
+    // Turn 1 plans a tool that takes a moment, giving steer a window to land
+    // before the safe point after the tool batch is persisted.
+    provider.push_events(tool_call_events(&[("call-1", "slow", "{}")]));
+    provider.push_events(text_events("done"));
+
+    let accepted = runtime
+        .start_run(start_request(
+            provider.clone(),
+            vec![Arc::new(ScriptedTool::cancel_aware_sleep(
+                "slow",
+                Duration::from_millis(300),
+            ))],
+        ))
+        .await
+        .expect("start_run accepted");
+
+    let accepted_steer = runtime
+        .steer(SteerRequest {
+            command_id: cmd(),
+            session_id: sid.clone(),
+            run_id: accepted.run_id.clone(),
+            content: "补充: 先看缓存".to_string(),
+        })
+        .await
+        .expect("steer accepted");
+    assert!(!accepted_steer.steer_id.is_empty());
+    assert!(accepted_steer.revision > 0);
+
+    wait_run_completed(&store, &accepted.run_id).await;
+
+    // The steer became an Applied queued input and a chain User entry.
+    let steers = store.list_steers(&sid).await.unwrap();
+    assert_eq!(steers.len(), 1);
+    assert_eq!(steers[0].content, "补充: 先看缓存");
+    assert!(matches!(steers[0].state, SteerState::Applied { .. }));
+
+    let snapshot = runtime.get_snapshot(&sid).await.unwrap();
+    let chain = &snapshot.chains[&main_branch_id()];
+    let injected = chain.iter().find(|entry| match &entry.message {
+        Message::User { blocks } => blocks.iter().any(|b| match b {
+            ContentBlock::Text { text } => text.contains("补充"),
+            _ => false,
+        }),
+        _ => false,
+    });
+    assert!(injected.is_some(), "steer user entry missing from chain");
+    assert!(snapshot.unapplied_steers.is_empty());
+
+    // The second provider request contained the injected user message.
+    let requests = provider.requests();
+    assert!(requests.len() >= 2, "run should have made a second request");
+    let second = &requests[1];
+    let has_injection = second.messages.iter().any(|m| match m {
+        kaynine_core::provider::ModelMessage::User { blocks } => blocks.iter().any(|b| match b {
+            ContentBlock::Text { text } => text.contains("补充"),
+            _ => false,
+        }),
+        _ => false,
+    });
+    assert!(has_injection, "injected steer not in second request");
+}
+
+#[tokio::test]
+async fn steer_without_active_run_rejected() {
+    let (runtime, _store, sid, _db) = setup().await;
+    let error = runtime
+        .steer(SteerRequest {
+            command_id: cmd(),
+            session_id: sid.clone(),
+            run_id: kaynine_core::ids::RunId::from("run-missing"),
+            content: "hello".to_string(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error, KaynineError::InvalidRequest);
 }
