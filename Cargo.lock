@@ -644,6 +644,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kaynine"
+version = "0.1.0"
+dependencies = [
+ "kaynine-core",
+ "kaynine-providers",
+ "kaynine-runtime",
+ "kaynine-store",
+ "kaynine-tools",
+]
+
+[[package]]
 name = "kaynine-core"
 version = "0.1.0"
 dependencies = [

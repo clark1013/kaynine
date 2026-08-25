@@ -2,36 +2,36 @@
 //! streaming tool-call run → shutdown → runtime recovery on the same SQLite
 //! db → fork at an intermediate entry → run on the forked branch.
 
-use kaynine_core::budget::BudgetPolicy;
-use kaynine_core::event::RealtimeEvent;
-use kaynine_core::ids::{BranchId, ModelId, SessionId};
-use kaynine_core::message::{ContentBlock, FinishReason};
-use kaynine_core::policy::AllowAllPolicy;
-use kaynine_core::provider::{ModelCapabilities, ProviderEvent};
-use kaynine_core::store::{
+use kaynine::core::budget::BudgetPolicy;
+use kaynine::core::event::RealtimeEvent;
+use kaynine::core::ids::{BranchId, ModelId, SessionId};
+use kaynine::core::message::{ContentBlock, FinishReason};
+use kaynine::core::policy::AllowAllPolicy;
+use kaynine::core::provider::{ModelCapabilities, ProviderEvent};
+use kaynine::core::store::{
     CreateSessionRequest, ForkOutcome, ForkRequest, RunState, SessionStore,
 };
-use kaynine_core::testing::{
+use kaynine::core::testing::{
     FakeCredentialProvider, FakeProvider, FakeTokenCounter, ScriptedTool,
 };
-use kaynine_core::tool::Tool;
-use kaynine_runtime::{AgentRuntime, StartRunRequest, SubscriptionItem};
-use kaynine_store::sqlite::SqliteStore;
+use kaynine::core::tool::Tool;
+use kaynine::runtime::{AgentRuntime, StartRunRequest, SubscriptionItem};
+use kaynine::store::sqlite::SqliteStore;
 use std::sync::Arc;
 use std::time::Duration;
 
 struct EnvCredentials;
 
 #[async_trait::async_trait]
-impl kaynine_core::provider::CredentialProvider for EnvCredentials {
+impl kaynine::core::provider::CredentialProvider for EnvCredentials {
     async fn resolve(
         &self,
-        _request: kaynine_core::provider::CredentialRequest,
-    ) -> Result<kaynine_core::provider::Credentials, kaynine_core::error::CredentialError> {
+        _request: kaynine::core::provider::CredentialRequest,
+    ) -> Result<kaynine::core::provider::Credentials, kaynine::core::error::CredentialError> {
         let key = std::env::var("KAYNINE_API_KEY")
             .or_else(|_| std::env::var("DEEPSEEK_API_KEY"))
             .unwrap_or_default();
-        Ok(kaynine_core::provider::Credentials {
+        Ok(kaynine::core::provider::Credentials {
             bearer: if key.is_empty() { None } else { Some(key) },
             headers: Vec::new(),
         })
@@ -80,7 +80,7 @@ async fn real_api_mode() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     let provider = Arc::new(
-        kaynine_providers::openai_compatible::OpenAiCompatibleProvider::new(
+        kaynine::providers::openai_compatible::OpenAiCompatibleProvider::new(
             "openai-compatible",
             &base,
             overrides,

@@ -2,21 +2,21 @@
 //! against an OpenAI-compatible gateway with sandboxed file tools, watch the
 //! session, and fork at an entry. Proof-of-integration only.
 
-use kaynine_core::budget::BudgetPolicy;
-use kaynine_core::error::{CredentialError, ProviderError};
-use kaynine_core::event::RealtimeEvent;
-use kaynine_core::ids::{BranchId, ModelId, SessionId};
-use kaynine_core::message::ContentBlock;
-use kaynine_core::policy::AllowAllPolicy;
-use kaynine_core::provider::{
+use kaynine::core::budget::BudgetPolicy;
+use kaynine::core::error::{CredentialError, ProviderError};
+use kaynine::core::event::RealtimeEvent;
+use kaynine::core::ids::{BranchId, ModelId, SessionId};
+use kaynine::core::message::ContentBlock;
+use kaynine::core::policy::AllowAllPolicy;
+use kaynine::core::provider::{
     CredentialProvider, CredentialRequest, Credentials, ModelCapabilities,
 };
-use kaynine_core::store::{CreateSessionRequest, ForkOutcome, ForkRequest, SessionStore};
-use kaynine_core::tool::Tool;
-use kaynine_providers::openai_compatible::OpenAiCompatibleProvider;
-use kaynine_runtime::{AgentRuntime, StartRunRequest, SubscriptionItem};
-use kaynine_store::sqlite::SqliteStore;
-use kaynine_tools::files::FileTools;
+use kaynine::core::store::{CreateSessionRequest, ForkOutcome, ForkRequest, SessionStore};
+use kaynine::core::tool::Tool;
+use kaynine::providers::openai_compatible::OpenAiCompatibleProvider;
+use kaynine::runtime::{AgentRuntime, StartRunRequest, SubscriptionItem};
+use kaynine::store::sqlite::SqliteStore;
+use kaynine::tools::files::FileTools;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager};
@@ -64,7 +64,7 @@ impl App {
     }
 }
 
-fn e(err: kaynine_core::error::KaynineError) -> String {
+fn e(err: kaynine::core::error::KaynineError) -> String {
     format!("{err:?}")
 }
 

@@ -2,13 +2,11 @@
 name = "kaynine-host-demo"
 version = "0.1.0"
 edition = "2021"
-license = "UNLICENSED"
+license = "Apache-2.0"
+publish = false
 
 [dependencies]
-kaynine-core = { path = "../../crates/kaynine-core" }
-kaynine-providers = { path = "../../crates/kaynine-providers" }
-kaynine-runtime = { path = "../../crates/kaynine-runtime" }
-kaynine-store = { path = "../../crates/kaynine-store" }
+kaynine = { path = "../../crates/kaynine" }
 async-trait = "0.1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }

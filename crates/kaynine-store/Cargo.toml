@@ -3,9 +3,14 @@ name = "kaynine-store"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+description = "SQLite-backed durable session store for Kaynine"
+keywords = ["sqlite", "session", "database", "agent"]
+categories = ["database"]
 
 [dependencies]
-kaynine-core = { path = "../kaynine-core" }
+kaynine-core = { path = "../kaynine-core", version = "0.1" }
 rusqlite = { version = "0.32", features = ["bundled"] }
 tokio = { workspace = true }
 serde = { workspace = true }

@@ -594,6 +594,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kaynine"
+version = "0.1.0"
+dependencies = [
+ "kaynine-core",
+ "kaynine-providers",
+ "kaynine-runtime",
+ "kaynine-store",
+ "kaynine-tools",
+]
+
+[[package]]
 name = "kaynine-core"
 version = "0.1.0"
 dependencies = [
@@ -614,10 +625,7 @@ name = "kaynine-host-demo"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "kaynine-core",
- "kaynine-providers",
- "kaynine-runtime",
- "kaynine-store",
+ "kaynine",
  "serde_json",
  "tokio",
  "tokio-util",
@@ -668,6 +676,19 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+]
+
+[[package]]
+name = "kaynine-tools"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "kaynine-core",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "uuid",
 ]
 
 [[package]]
@@ -1068,6 +1089,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
+name = "signal-hook-registry"
+version = "1.4.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c4db69cba1110affc0e9f7bcd48bbf87b3f4fc7c61fc9155afd4c469eb3d6c1b"
+dependencies = [
+ "errno",
+ "libc",
+]
+
+[[package]]
 name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1217,6 +1248,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",

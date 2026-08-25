@@ -3,9 +3,14 @@ name = "kaynine-tools"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+description = "Sandboxed file and subprocess tool packs for Kaynine"
+keywords = ["agent", "tools", "subprocess", "files"]
+categories = ["development-tools"]
 
 [dependencies]
-kaynine-core = { path = "../kaynine-core" }
+kaynine-core = { path = "../kaynine-core", version = "0.1" }
 tokio = { workspace = true, features = ["fs", "io-util", "process"] }
 serde = { workspace = true }
 serde_json = { workspace = true }

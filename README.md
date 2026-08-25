@@ -17,9 +17,16 @@ The host owns credentials, tools, policy, and presentation. The following
 example creates a durable session, connects an OpenAI-compatible provider, and
 streams one run. Subscribe before starting the run so no live event is missed.
 
+Add the facade crate and every Kaynine module is available under one
+dependency:
+
+```toml
+kaynine = "0.1"
+```
+
 ```rust
 use async_trait::async_trait;
-use kaynine_core::{
+use kaynine::core::{
     budget::BudgetPolicy,
     error::CredentialError,
     event::RealtimeEvent,
@@ -31,9 +38,9 @@ use kaynine_core::{
     },
     store::CreateSessionRequest,
 };
-use kaynine_providers::openai_compatible::OpenAiCompatibleProvider;
-use kaynine_runtime::{AgentRuntime, StartRunRequest, SubscriptionItem};
-use kaynine_store::sqlite::SqliteStore;
+use kaynine::providers::openai_compatible::OpenAiCompatibleProvider;
+use kaynine::runtime::{AgentRuntime, StartRunRequest, SubscriptionItem};
+use kaynine::store::sqlite::SqliteStore;
 use std::{path::Path, sync::Arc, time::Duration};
 
 struct EnvCredentials;
@@ -136,6 +143,7 @@ integration.
 
 | Crate | Responsibility |
 | --- | --- |
+| `kaynine` | Facade crate re-exporting everything below as one dependency |
 | `kaynine-core` | Domain types, extension traits, and the agent loop |
 | `kaynine-runtime` | Sessions, runs, subscriptions, and the host facade |
 | `kaynine-providers` | Model provider adapters |

@@ -3,9 +3,14 @@ name = "kaynine-providers"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+description = "OpenAI Responses, Anthropic Messages, and OpenAI-compatible streaming providers for Kaynine"
+keywords = ["openai", "anthropic", "llm", "provider", "ai"]
+categories = ["api-bindings"]
 
 [dependencies]
-kaynine-core = { path = "../kaynine-core" }
+kaynine-core = { path = "../kaynine-core", version = "0.1" }
 reqwest = { version = "0.12", features = ["json", "stream"] }
 tokio = { workspace = true }
 tokio-util = { workspace = true }

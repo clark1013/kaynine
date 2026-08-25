@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/kaynine",
     "crates/kaynine-core",
     "crates/kaynine-runtime",
     "crates/kaynine-providers",
@@ -12,7 +13,8 @@ exclude = ["examples/host-demo", "examples/tauri-minimal"]
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-license = "UNLICENSED"
+license = "Apache-2.0"
+repository = "https://github.com/clark1013/kaynine"
 
 [workspace.dependencies]
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }

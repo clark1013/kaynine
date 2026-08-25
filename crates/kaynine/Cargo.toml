@@ -1,0 +1,17 @@
+[package]
+name = "kaynine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+description = "Host-agnostic, single-agent framework for Rust applications"
+keywords = ["agent", "llm", "ai", "framework", "assistant"]
+categories = ["asynchronous"]
+
+[dependencies]
+kaynine-core = { path = "../kaynine-core", version = "0.1" }
+kaynine-providers = { path = "../kaynine-providers", version = "0.1" }
+kaynine-runtime = { path = "../kaynine-runtime", version = "0.1" }
+kaynine-store = { path = "../kaynine-store", version = "0.1" }
+kaynine-tools = { path = "../kaynine-tools", version = "0.1" }
