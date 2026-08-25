@@ -1,0 +1,217 @@
+direction: down
+title: |md
+  # Kaynine v0.1 — 宿主无关的单 Agent 框架
+  依赖方向单向:providers / store / runtime / tools → core(SPEC §3)
+| {near: top-center}
+
+hosts: 宿主层 {
+  shape: rectangle
+  style.fill: "#eef6ff"
+  tauri: |md
+    **Tauri 产品**
+    `examples/tauri-minimal`
+  |
+  cli: |md
+    **CLI**(未来)
+    参数与终端渲染
+  |
+  server: |md
+    **Server**(未来)
+    HTTP/WS/CBOR
+  |
+}
+
+runtime: kaynine-runtime {
+  style.fill: "#f2f7ee"
+  service: |md
+    **AgentService / AgentRuntime**
+    命令入口 · Actor 注册表 · shutdown
+  |
+  actor: |md
+    **Session Actor**(每会话一个)
+    Writer Lease 续租/接管 · 崩溃恢复事务
+    current_revision 内存跟踪
+  |
+  runtask: |md
+    **Run 任务**
+    RunHooks 持久化桥(先落库再执行)
+    Interactive 审批(持久化→广播→等待)
+    实时事件转发(revision + run_seq)
+  |
+  sub: |md
+    **订阅**
+    Snapshot 优先 · ResyncRequired
+  |
+}
+
+core: kaynine-core {
+  style.fill: "#fdf3e7"
+  loop: |md
+    **Agent Loop**(§7)
+    Policy 门(Allow/Deny/Ask→Fail Closed)
+    工具批次(Sequential / ParallelSafe)
+    Steer 安全点注入 · 取消合成(in_doubt)
+  |
+  compact: |md
+    **压缩循环**(§10)
+    阈值触发 · 严格递减守卫
+    ContextOverflow 单次重试
+  |
+  assembler: |md
+    **ResponseAssembler**
+    确定性流组装 · 毒化锁存
+    truncated/invalid 分类(§4.4)
+  |
+  chain: |md
+    **消息链校验**
+    悬空 ToolCall 拒绝
+    连续结果分组合并(§6.3)
+  |
+  budget: |md
+    **预算决策**(§10)
+    input + 预留 + 余量 ≤ 窗口
+  |
+  prompt: |md
+    **PromptComposer / Skill**(§9)
+    每 Turn 组装 · SKILL.md 目录
+    activate_skill 状态跟踪
+  |
+  ports: |md
+    **端口 Traits**
+    `ModelProvider` · `TokenCounter`
+    `CredentialProvider` · `Tool`
+    `Policy` · `SessionStore`
+    `PromptLayer` · `ContextProvider`
+    `RunHooks` · `SteerSource` · `ApprovalHandler`
+  |
+}
+
+store: kaynine-store {
+  style.fill: "#f6eef7"
+  sqlite: SQLite {
+    shape: cylinder
+    events: |md
+      **session_events** 权威事件日志
+      (Revision 连续分配)
+    |
+    proj: |md
+      **投影表**
+      sessions / branches / entries
+      runs / tool_calls / queued_inputs
+      summaries / approval_records / blobs
+    |
+    lease: |md
+      writer_leases(Generation 接管)
+      command_results(幂等)
+    |
+  }
+}
+
+providers: kaynine-providers {
+  style.fill: "#eef7f5"
+  openai: OpenAI Responses
+  anthropic: Anthropic Messages\n(count_tokens 精确计数)
+  compat: OpenAI-compatible\n(必须提供能力覆盖)
+  infra: http / sse / retry / catalog
+}
+
+tools: kaynine-tools {
+  style.fill: "#f7f4ee"
+  files: 文件工具(沙箱 + 原子写)
+  proc: 进程工具(超时 + 取消)
+}
+
+llm: 模型 API {
+  shape: cloud
+}
+
+user: 审批/Steer 来源(宿主 UI) {
+  shape: person
+}
+
+hosts.tauri -> runtime.service: "命令(必带 command_id)"
+runtime.service -> runtime.actor: "mpsc 串行化"
+runtime.actor -> runtime.runtask: spawn
+runtime.runtask -> runtime.sub: "broadcast 实时事件"
+runtime.sub -> hosts.tauri: "Snapshot → Event 流"
+
+runtime.actor -> store.sqlite: "append_events 单事务: 校验 Lease + Expected Revision → 追加事件 → 更新投影 → Revision+1"
+runtime.runtask -> store.sqlite: "每轮权威事件: User/Assistant 落库 → ToolCall 计划 → ToolResult → Summary → RunTerminal"
+
+runtime.runtask -> core.loop: LoopParams(history + hooks)
+core.loop -> core.assembler: ProviderEvent 流
+core.loop -> core.chain: 投影 + 校验
+core.loop -> core.budget: TokenMeasurement
+core.loop -> core.compact: 超阈值
+core.loop -> core.prompt: PromptContext(turn)
+core.loop -> core.ports: 依赖倒置
+
+providers -> core.ports: "实现 ModelProvider / TokenCounter" {style.stroke-dash: 3}
+store -> core.ports: "实现 SessionStore" {style.stroke-dash: 3}
+tools -> core.ports: "实现 Tool" {style.stroke-dash: 3}
+
+providers -> llm: "HTTPS + SSE(每次尝试解析凭据)"
+tools -> user: "Capability 声明(可选)"
+hosts.tauri -> user: "resolve_approval / steer"
+
+layers: {
+  run: {
+    direction: down
+    title: |md
+      # Run 数据流(SPEC §7)
+      权威事件先落库,实时事件只广播;每轮重复 4-10
+    | {near: top-center}
+
+    phase1: 提交阶段 {
+      style.fill: "#f2f7ee"
+      s1: "1. Actor 接受命令(幂等 command_id)"
+      s2: "2. 单事务: User Message + RunStarted 落库"
+      s3: "3. 返回 RunAccepted"
+    }
+    phase2: 每轮构建 {
+      style.fill: "#fdf3e7"
+      s4: "4. 链重建 + 悬空校验(load_chain)"
+      s5: "5. PromptComposer 每 Turn 组装"
+      s6: "6. TokenCounter 计数(凭据单独解析)"
+      s7: "7. 预算判定: 超阈值→压缩→重数"
+    }
+    phase3: 流式阶段 {
+      style.fill: "#eef6ff"
+      s8: "8. Provider 流式请求(Delta 广播)"
+      s9: "9. ResponseAssembler 组装完整消息"
+      s10: "10. Assistant 落库(先于工具执行)"
+    }
+    phase4: 工具阶段 {
+      style.fill: "#f6eef7"
+      s11: "11. ToolCall 计划落库"
+      s12: "12. Policy 门: Deny→结构化错误继续"
+      s13: "13. 批次执行(ParallelSafe 并发)"
+      s14: "14. ToolResult 按原顺序落库"
+    }
+    phase5: 收敛 {
+      style.fill: "#eef7f5"
+      s15: "15. 安全点注入 Steer(有则继续)"
+      s16: "16. 无工具且无 Steer → RunTerminal"
+    }
+    terminal: 终态 {
+      shape: diamond
+      style.fill: "#fff3cd"
+      t1: completed
+      t2: cancelled
+      t3: failed
+      t4: interrupted
+    }
+
+    phase1.s1 -> phase1.s2 -> phase1.s3
+    phase1.s3 -> phase2.s4
+    phase2.s4 -> phase2.s5 -> phase2.s6 -> phase2.s7
+    phase2.s7 -> phase3.s8: 预算内
+    phase3.s8 -> phase3.s9 -> phase3.s10
+    phase3.s10 -> phase4.s11: 有 ToolCall
+    phase4.s11 -> phase4.s12 -> phase4.s13 -> phase4.s14
+    phase4.s14 -> phase5.s15
+    phase5.s15 -> phase2.s4: "有 Steer → 下一轮" {style.stroke-dash: 3}
+    phase3.s10 -> phase5.s16: 无 ToolCall
+    phase5.s16 -> terminal
+  }
+}
