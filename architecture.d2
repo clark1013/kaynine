@@ -1,0 +1,135 @@
+direction: down
+
+classes: {
+  pkg: {
+    style: {
+      fill: transparent
+      stroke-dash: 4
+      border-radius: 10
+      font-size: 16
+      bold: true
+    }
+  }
+  leaf: {
+    style: {
+      fill: "#f8fafc"
+      border-radius: 6
+      font-size: 13
+    }
+  }
+  entry: {
+    style: {
+      fill: "#fef3c7"
+      border-radius: 6
+    }
+  }
+  external: {
+    style: {
+      fill: "#f1f5f9"
+      stroke-dash: 3
+      border-radius: 12
+    }
+  }
+}
+
+user: User {
+  shape: person
+  style.fill: "#e0e7ff"
+}
+
+host: "Host Products · embed kaynine" {
+  shape: package
+  class: pkg
+  style.fill: "#eff6ff"
+
+  tauri: "Tauri Desktop App\ncommands · events · lifecycle" { class: entry }
+  future: "CLI · Server (future)" { class: leaf }
+}
+
+runtime: "kaynine-runtime · Session Orchestration" {
+  shape: package
+  class: pkg
+  style.fill: "#e0e7ff"
+
+  service: "AgentService Facade\nstart_run · steer · cancel · snapshot · subscribe" { class: leaf }
+  actor: "Session Actor\nsingle writer per session" { class: leaf }
+  run: "Run Manager\npersist authoritative events\nthen broadcast realtime" { class: leaf }
+  policy: "Policy Chain\nhard-deny → grants → session → product" { class: leaf }
+  approval: "Interactive Approval\npersist-first · deadlines · late resolve" { class: leaf }
+}
+
+core: "kaynine-core · Domain & Agent Loop" {
+  shape: package
+  class: pkg
+  style.fill: "#ecfdf5"
+
+  model: "Domain Model\nSession · Run · Turn · Message · Event" { class: leaf }
+  loop: "Agent Loop\ntool-calling · steer · cancel" { class: leaf }
+  assembler: "Stream Assembler\nchunk assembly · tool-chain validation" { class: leaf }
+  context: "Prompt · Context · Skills\nlayers · context providers · SKILL.md" { class: leaf }
+  budget: "Budget & Compaction\ntoken budget · summary checkpoint" { class: leaf }
+  ports: "Port Traits\nModelProvider · Tool · Policy · SessionStore\nCredential · PromptLayer · ContextProvider" { class: leaf }
+}
+
+adapters: "Adapters · implement core ports" {
+  shape: package
+  class: pkg
+  direction: right
+
+  providers: "kaynine-providers · Model Access" {
+    shape: package
+    class: pkg
+    style.fill: "#fef2f2"
+
+    openai: "OpenAI Responses" { class: leaf }
+    compat: "OpenAI-compatible\nany gateway" { class: leaf }
+    anthropic: "Anthropic" { class: leaf }
+    http: "Shared HTTP Stack\nSSE · retry · backoff" { class: leaf }
+    catalog: "Model Catalog\nstatic caps + overrides" { class: leaf }
+  }
+
+  store: "kaynine-store · Persistence" {
+    shape: package
+    class: pkg
+    style.fill: "#f6eef7"
+
+    eventlog: "Event Log\nappend · leases" { class: leaf }
+    recovery: "Recovery\nreplay · rebuild state" { class: leaf }
+  }
+
+  tools: "kaynine-tools · Tool Packs" {
+    shape: package
+    class: pkg
+    style.fill: "#f7f4ee"
+
+    files: "File Pack\nread · write · list · glob" { class: leaf }
+    process: "Process Pack\nspawn · kill · capture" { class: leaf }
+  }
+}
+
+llm: "LLM APIs" {
+  shape: cloud
+  class: external
+}
+
+db: "session.db\nevent-sourced state" {
+  shape: cylinder
+  class: external
+}
+
+fs: "Host Filesystem & OS Processes" {
+  class: external
+}
+
+user -> host.tauri
+host.tauri -> runtime.service: "commands · subscriptions"
+runtime.actor -> core.loop: "drives run"
+runtime.run -> adapters.store: "append · recover"
+
+adapters.providers -> core.ports: "ModelProvider" { style.stroke-dash: 3 }
+adapters.store -> core.ports: "SessionStore" { style.stroke-dash: 3 }
+adapters.tools -> core.ports: "Tool" { style.stroke-dash: 3 }
+
+adapters.providers.http -> llm: "HTTPS · SSE"
+adapters.store -> db: "SQLite file"
+adapters.tools -> fs: "side effects"
