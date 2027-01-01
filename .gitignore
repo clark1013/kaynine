@@ -1,2 +1,6 @@
-/target
+# Unanchored on purpose: matches target/ at any depth, including the
+# excluded example crates (examples/*/target). A leading "/" would anchor
+# it to the repo root and let those slip through again.
+target/
+
 /docs
